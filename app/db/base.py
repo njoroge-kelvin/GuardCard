@@ -28,8 +28,3 @@ class Base(DeclarativeBase):
     so Alembic's autogenerate can discover the tables via Base.metadata."""
 
     metadata = MetaData(naming_convention=NAMING_CONVENTION)
-
-
-# Import all model modules here so they register on Base.metadata and
-# Alembic autogenerate can see them, e.g.:
-# from app.models.user import User  # noqa: F401
