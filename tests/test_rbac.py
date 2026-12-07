@@ -5,6 +5,16 @@ from app.models.enums import Role
 from tests.conftest import make_user
 
 
+async def test_admin_without_merchant_cannot_use_merchant_only_actions(client, admin_h):
+    assert (
+        await client.post(
+            "/tokenize",
+            json={"pan": "4111111111111111", "exp_month": 1, "exp_year": 2099},
+            headers=admin_h,
+        )
+    ).status_code == 403
+
+
 async def test_require_role_factory_allows_listed_roles_only():
     from httpx import ASGITransport, AsyncClient
 

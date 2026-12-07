@@ -53,3 +53,18 @@ class RefreshRequest(_Strict):
 class UserUpdate(_Strict):
     role: Role | None = None
     is_active: bool | None = None
+
+
+# --- tokens ---------------------------------------------------------------------------------
+class TokenizeRequest(_Strict):
+    pan: str = Field(min_length=13, max_length=23, repr=False)  # allows spaces/dashes
+    exp_month: int = Field(ge=1, le=12)
+    exp_year: int = Field(ge=2000, le=2100)
+
+
+class CardTokenOut(_Out):
+    token: str
+    brand: str
+    bin: str
+    last4: str
+    created_at: datetime

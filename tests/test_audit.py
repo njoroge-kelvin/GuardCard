@@ -50,3 +50,14 @@ async def test_audit_log_is_append_only_in_the_database():
             with pytest.raises(DBAPIError, match="append-only"):
                 await conn.execute(text(stmt))
     assert await _actions() == ["test.action"]
+
+
+async def test_failed_requests_do_not_leave_audit_rows_for_actions_that_didnt_happen(
+    client, merchant_h
+):
+    await client.post(
+        "/tokenize",
+        json={"pan": "4111111111111112", "exp_month": 1, "exp_year": 2099},
+        headers=merchant_h,
+    )
+    assert "card.tokenize" not in await _actions()

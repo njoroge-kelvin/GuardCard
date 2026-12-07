@@ -90,3 +90,13 @@ async def other_h():
 @pytest_asyncio.fixture
 async def admin_h():
     return (await make_user("admin@example.com", Role.ADMIN))[1]
+
+
+async def tokenize(client, headers, pan=VISA_PAN, month=12, year=2099) -> str:
+    r = await client.post(
+        "/tokenize",
+        json={"pan": pan, "exp_month": month, "exp_year": year},
+        headers=headers,
+    )
+    assert r.status_code in (200, 201), r.text
+    return r.json()["token"]

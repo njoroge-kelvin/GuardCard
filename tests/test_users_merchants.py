@@ -94,3 +94,15 @@ async def test_role_column_rejects_unknown_values():
                     "values (gen_random_uuid(), 'z@example.com', 'h', 'superuser', true, now(), now())"
                 )
             )
+
+
+async def test_merchant_users_share_their_merchants_data(client):
+    """Two users of one merchant see the same tokens; another merchant's users don't."""
+    from tests.conftest import make_user, tokenize
+
+    u1, h1 = await make_user("u1@example.com")
+    _, h2 = await make_user("u2@example.com", merchant_id=u1.merchant_id)
+    _, h3 = await make_user("u3@example.com")
+    token = await tokenize(client, h1)
+    assert (await client.get(f"/tokens/{token}", headers=h2)).status_code == 200
+    assert (await client.get(f"/tokens/{token}", headers=h3)).status_code == 404
