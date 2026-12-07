@@ -26,3 +26,19 @@ class DisputeCategory(str, enum.Enum):
     INCORRECT_AMOUNT = "incorrect_amount"
     LATE_PRESENTMENT = "late_presentment"
     NO_AUTHORIZATION = "no_authorization"
+
+
+class CardholderReason(str, enum.Enum):
+    """What the cardholder told their bank; the merchant-submitted claim field the classifier reads."""
+
+    DID_NOT_AUTHORIZE = "did_not_authorize"
+    DO_NOT_RECOGNIZE = "do_not_recognize"
+    DID_NOT_RECEIVE = "did_not_receive"
+    NOT_AS_DESCRIBED = "not_as_described"
+    CANCELLED_SUBSCRIPTION = "cancelled_subscription"
+    REFUND_NOT_RECEIVED = "refund_not_received"
+    CHARGED_TWICE = "charged_twice"
+    WRONG_AMOUNT = "wrong_amount"
+    CHARGED_TOO_LATE = "charged_too_late"
+    NO_AUTHORIZATION_CODE = "no_authorization_code"
+    OTHER = "other"
