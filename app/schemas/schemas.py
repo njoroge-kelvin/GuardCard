@@ -9,6 +9,8 @@ from pydantic import (
 )
 
 from app.models.enums import (
+    DisputeCategory,
+    Network,
     Role,
 )
 
@@ -68,3 +70,42 @@ class CardTokenOut(_Out):
     bin: str
     last4: str
     created_at: datetime
+
+
+# --- reason codes / requirements ----------------------------------------------------------------
+class ReasonCodeOut(_Out):
+    id: uuid.UUID
+    network: Network
+    code: str
+    description: str
+    category: str
+    required_evidence_hint: str | None
+    is_active: bool
+
+
+class ReasonCodeCreate(_Strict):
+    network: Network
+    code: str = Field(min_length=1, max_length=10)
+    description: str = Field(min_length=1, max_length=200)
+    category: str = Field(min_length=1, max_length=60)
+    required_evidence_hint: str | None = Field(default=None, max_length=2000)
+
+
+class ReasonCodeUpdate(_Strict):
+    description: str | None = Field(default=None, min_length=1, max_length=200)
+    category: str | None = Field(default=None, min_length=1, max_length=60)
+    required_evidence_hint: str | None = Field(default=None, max_length=2000)
+    is_active: bool | None = None
+
+
+class MappingIn(_Strict):
+    network: Network
+    dispute_category: DisputeCategory
+    reason_code: str = Field(description="Code to map to, e.g. '10.4'")
+
+
+class ResolvedReasonCodeOut(BaseModel):
+    reason_code: ReasonCodeOut | None
+    needs_manual_review: bool
+    note: str | None
+    checklist_codes: list[str]
