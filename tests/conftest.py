@@ -26,6 +26,7 @@ from app.db.session import AsyncSessionLocal, engine
 from app.main import app
 from app.models.enums import Role
 from app.models.models import Merchant, User
+from app.seed.reference_data import seed_reference_data
 
 PASSWORD = "correct horse battery staple"
 VISA_PAN = "4111 1111 1111 1111"
@@ -38,6 +39,7 @@ async def _db():
         await conn.run_sync(Base.metadata.drop_all)
         await conn.run_sync(Base.metadata.create_all)
     async with AsyncSessionLocal() as db:
+        await seed_reference_data(db)
         await db.commit()
     yield
 

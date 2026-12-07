@@ -11,6 +11,7 @@ from sqlalchemy import (
     ForeignKey,
     LargeBinary,
     String,
+    Text,
     UniqueConstraint,
     Uuid,
     event,
@@ -20,6 +21,8 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.db.audit_triggers import AUDIT_LOG_IMMUTABLE_DDL
 from app.db.base import Base
 from app.models.enums import (
+    DisputeCategory,
+    Network,
     Role,
 )
 
@@ -116,6 +119,41 @@ class CardToken(Base, TimestampMixin):
     enc_ciphertext: Mapped[bytes] = mapped_column(LargeBinary, comment="AES-256-GCM(PAN + expiry)")
 
 
+class ReasonCode(Base):
+    __tablename__ = "reason_codes"
+    __table_args__ = (UniqueConstraint("network", "code", name="uq_reason_codes_network_code"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    network: Mapped[Network] = mapped_column(_enum(Network, "network"))
+    code: Mapped[str] = mapped_column(String(10))
+    description: Mapped[str] = mapped_column(String(200))
+    category: Mapped[str] = mapped_column(String(60))
+    required_evidence_hint: Mapped[str | None] = mapped_column(Text, nullable=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+
+
+class ReasonCodeMapping(Base):
+    """(network, dispute category) -> reason code. The reason-code engine's lookup table."""
+
+    __tablename__ = "reason_code_mappings"
+    __table_args__ = (
+        UniqueConstraint(
+            "network",
+            "dispute_category",
+            name="uq_reason_code_mappings_network_category",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    network: Mapped[Network] = mapped_column(_enum(Network, "network"))
+    dispute_category: Mapped[DisputeCategory] = mapped_column(
+        _enum(DisputeCategory, "dispute_category")
+    )
+    reason_code_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("reason_codes.id"), index=True)
+
+    reason_code: Mapped[ReasonCode] = relationship(lazy="joined")
+
+
 class AuditLog(Base):
     """Append-only security audit trail. Must never contain PANs or secrets.
 
@@ -145,5 +183,7 @@ __all__ = [
     "AuditLog",
     "CardToken",
     "Merchant",
+    "ReasonCode",
+    "ReasonCodeMapping",
     "User",
 ]
