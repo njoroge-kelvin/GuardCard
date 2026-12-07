@@ -1,12 +1,15 @@
 import base64
 import os
 import tempfile
+import uuid
 
 # --- environment must be set BEFORE importing anything from `app` --------------------
 _tmp = tempfile.mkdtemp(prefix="guardcard-test-")
 os.environ.update(
     ENVIRONMENT="test",
     DATABASE_URL=os.environ.get("TEST_DATABASE_URL") or f"sqlite+aiosqlite:///{_tmp}/test.db",
+    JWT_KEYS="k1:test-signing-key-test-signing-key-0001,k2:test-signing-key-test-signing-key-0002",
+    JWT_ACTIVE_KEY_ID="k1",
     BCRYPT_ROUNDS="4",  # fast hashes in tests; production default is 12
     ENCRYPTION_KEYS="v1:" + base64.b64encode(b"\x01" * 32).decode(),
     ENCRYPTION_ACTIVE_KEY_ID="v1",
@@ -14,10 +17,15 @@ os.environ.update(
     BACKEND_CORS_ORIGINS="http://localhost",
 )
 
+import httpx
 import pytest_asyncio
 
+from app.core.security import create_access_token, hash_password
 from app.db.base import Base
 from app.db.session import AsyncSessionLocal, engine
+from app.main import app
+from app.models.enums import Role
+from app.models.models import Merchant, User
 
 PASSWORD = "correct horse battery staple"
 
@@ -30,3 +38,53 @@ async def _db():
     async with AsyncSessionLocal() as db:
         await db.commit()
     yield
+
+
+@pytest_asyncio.fixture
+async def client():
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test/api/v1") as c:
+        yield c
+
+
+async def make_user(
+    email: str, role: Role = Role.MERCHANT_USER, merchant_id: uuid.UUID | None = None
+) -> tuple[User, dict]:
+    """Create a user directly in the DB. Merchant users get a fresh merchant unless merchant_id is given."""
+    async with AsyncSessionLocal() as db:
+        if role == Role.MERCHANT_USER and merchant_id is None:
+            merchant = Merchant(name=f"Merchant of {email}")
+            db.add(merchant)
+            await db.flush()
+            merchant_id = merchant.id
+        user = User(
+            id=uuid.uuid4(),
+            email=email,
+            hashed_password=hash_password(PASSWORD),
+            role=role,
+            merchant_id=merchant_id,
+        )
+        db.add(user)
+        await db.commit()
+        await db.refresh(user)
+    return user, {"Authorization": f"Bearer {create_access_token(str(user.id), role.value)}"}
+
+
+@pytest_asyncio.fixture
+async def merchant():
+    return await make_user("merchant@example.com")
+
+
+@pytest_asyncio.fixture
+async def merchant_h(merchant):
+    return merchant[1]
+
+
+@pytest_asyncio.fixture
+async def other_h():
+    return (await make_user("other@example.com"))[1]
+
+
+@pytest_asyncio.fixture
+async def admin_h():
+    return (await make_user("admin@example.com", Role.ADMIN))[1]

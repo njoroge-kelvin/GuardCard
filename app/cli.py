@@ -10,6 +10,7 @@ import asyncio
 import base64
 import getpass
 import os
+import secrets
 import sys
 
 from sqlalchemy import select
@@ -22,6 +23,8 @@ from app.models.models import User
 
 def generate_keys() -> None:
     print("# Add to your environment / secrets manager (never commit these):")
+    print(f"JWT_KEYS=k1:{secrets.token_urlsafe(48)}")
+    print("JWT_ACTIVE_KEY_ID=k1")
     print(f"ENCRYPTION_KEYS=v1:{base64.b64encode(os.urandom(32)).decode()}")
     print("ENCRYPTION_ACTIVE_KEY_ID=v1")
     print(f"FINGERPRINT_KEY={base64.b64encode(os.urandom(32)).decode()}")

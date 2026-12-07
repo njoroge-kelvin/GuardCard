@@ -1,9 +1,22 @@
+from typing import Any
+
 from fastapi import APIRouter
 
+from app.api.endpoints import auth
 
 api_router = APIRouter()
+
+# Errors shared by (nearly) every authenticated endpoint, documented once in the OpenAPI schema.
+_COMMON: dict[int | str, dict[str, Any]] = {
+    401: {"description": "Missing, invalid or expired access token"},
+    422: {"description": "Validation error (the rejected input is never echoed back)"},
+    429: {"description": "Rate limit exceeded; see the Retry-After and X-RateLimit-* headers"},
+}
 
 
 @api_router.get("/health", tags=["health"], summary="Liveness probe")
 async def health_check() -> dict[str, str]:
     return {"status": "ok"}
+
+
+api_router.include_router(auth.router, prefix="/auth", tags=["auth"], responses=_COMMON)
