@@ -28,6 +28,8 @@ from app.models.enums import Role
 from app.models.models import Merchant, User
 
 PASSWORD = "correct horse battery staple"
+VISA_PAN = "4111 1111 1111 1111"
+MC_PAN = "5555555555554444"
 
 
 @pytest_asyncio.fixture(autouse=True)

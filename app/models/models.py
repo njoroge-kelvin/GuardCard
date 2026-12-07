@@ -9,7 +9,9 @@ from sqlalchemy import (
     DateTime,
     Enum,
     ForeignKey,
+    LargeBinary,
     String,
+    UniqueConstraint,
     Uuid,
     event,
 )
@@ -81,6 +83,39 @@ class User(Base, TimestampMixin):
     merchant: Mapped[Merchant | None] = relationship(lazy="joined")
 
 
+class CardToken(Base, TimestampMixin):
+    """A tokenised card. The PAN exists only inside the AES-256-GCM envelope (enc_* columns)."""
+
+    __tablename__ = "card_tokens"
+    __table_args__ = (
+        UniqueConstraint("merchant_id", "fingerprint", name="uq_card_tokens_merchant_fingerprint"),
+        {
+            "comment": "Tokenised cards. NO column holding a raw PAN (or CVV/CVC) may ever be added to this "
+            "table: the PAN lives only inside the encrypted envelope (enc_*). Enforced by code review "
+            "and by tests/test_api.py::test_no_plaintext_pan_anywhere_at_rest."
+        },
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    token: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    merchant_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("merchants.id"), index=True)
+    fingerprint: Mapped[str] = mapped_column(
+        String(64), comment="HMAC-SHA256(PAN) for duplicate detection"
+    )
+    brand: Mapped[str] = mapped_column(String(20))
+    bin: Mapped[str] = mapped_column(
+        String(6), comment="First 6 digits (PCI DSS permits BIN + last 4)"
+    )
+    last4: Mapped[str] = mapped_column(String(4))
+
+    enc_key_id: Mapped[str] = mapped_column(
+        String(64), index=True, comment="key version that wrapped the data key"
+    )
+    enc_wrapped_dek: Mapped[bytes] = mapped_column(LargeBinary)
+    enc_nonce: Mapped[bytes] = mapped_column(LargeBinary)
+    enc_ciphertext: Mapped[bytes] = mapped_column(LargeBinary, comment="AES-256-GCM(PAN + expiry)")
+
+
 class AuditLog(Base):
     """Append-only security audit trail. Must never contain PANs or secrets.
 
@@ -108,6 +143,7 @@ for _ddl in AUDIT_LOG_IMMUTABLE_DDL:
 
 __all__ = [
     "AuditLog",
+    "CardToken",
     "Merchant",
     "User",
 ]
