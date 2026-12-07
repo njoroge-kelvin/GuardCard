@@ -16,6 +16,8 @@ class Settings(BaseSettings):
     # Comma-separated list of allowed origins, e.g. "http://localhost:3000,https://example.com"
     BACKEND_CORS_ORIGINS: str = "*"
 
+    BCRYPT_ROUNDS: int = 12  # work factor; each +1 doubles the cost
+
     # --- Cryptography / key management -------------------------------------
     # Key-encryption keys (KEKs), comma-separated "key_id:base64(32 bytes)" pairs.
     # Old keys must stay listed until every record has been re-wrapped (see

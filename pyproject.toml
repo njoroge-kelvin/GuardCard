@@ -12,6 +12,7 @@ dependencies = [
     "pydantic-settings",
     "asyncpg",
     "bcrypt>=4.1",
+    "passlib[bcrypt]",
     "python-jose[cryptography]",
     "cryptography",
     "boto3",
