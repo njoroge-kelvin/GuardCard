@@ -34,12 +34,20 @@ from app.schemas.schemas import (
     DisputePage,
     DisputeSummary,
     EvidenceOut,
+    PriorTransactionsIn,
+    RequirementOut,
     StateHistoryOut,
+    ValidationOut,
 )
 from app.services import evidence as evidence_service
 from app.services import reason_code_engine, tokenizer_engine
 from app.services.audit import audit
 from app.services.dispute_classifier import ClaimFacts, get_classifier
+from app.services.evidence_validator import (
+    ValidationResult,
+    load_requirements,
+    validate_evidence,
+)
 from app.services.storage import StorageError
 
 router = APIRouter()
@@ -71,6 +79,20 @@ def _out(d: Dispute) -> DisputeOut:
         updated_at=d.updated_at,
         evidence=[EvidenceOut.model_validate(e) for e in d.evidence],
         state_history=[StateHistoryOut.model_validate(h) for h in d.state_history],
+    )
+
+
+def _validation_out(r: ValidationResult) -> ValidationOut:
+    def conv(items):
+        return [RequirementOut(**i.__dict__) for i in items]
+
+    return ValidationOut(
+        passed=r.passed,
+        score=r.score,
+        max_score=r.max_score,
+        summary=r.summary,
+        satisfied=conv(r.satisfied),
+        missing=conv(r.missing),
     )
 
 
@@ -223,6 +245,41 @@ async def classify_dispute(
     )
     await db.flush()
     return _out(await load_dispute(db, admin, dispute.id))
+
+
+@router.put(
+    "/disputes/{dispute_id}/prior-transactions",
+    response_model=DisputeOut,
+    summary="Supply history for Visa Compelling Evidence 3.0",
+)
+async def set_prior_transactions(
+    dispute_id: uuid.UUID, body: PriorTransactionsIn, db: DB, user: CurrentUser
+) -> DisputeOut:
+    """Replaces any previous list. Only while the dispute is open."""
+    dispute = await load_dispute(db, user, dispute_id, lock=True)
+    if dispute.state != DisputeState.OPEN:
+        raise HTTPException(status.HTTP_409_CONFLICT, "Dispute is no longer open")
+    dispute.prior_transactions = body.model_dump(mode="json")["prior_transactions"]
+    audit(
+        db,
+        user,
+        "dispute.prior_transactions",
+        "dispute",
+        dispute.id,
+        count=len(dispute.prior_transactions),
+    )
+    return _out(dispute)
+
+
+@router.get(
+    "/disputes/{dispute_id}/evidence/validate",
+    response_model=ValidationOut,
+    summary="Dry-run the pre-submission validation",
+)
+async def validate(dispute_id: uuid.UUID, db: DB, user: CurrentUser) -> ValidationOut:
+    """Scores the evidence on file against the network checklist and lists what is satisfied and missing."""
+    dispute = await load_dispute(db, user, dispute_id)
+    return _validation_out(validate_evidence(dispute, await load_requirements(db, dispute)))
 
 
 @router.post(

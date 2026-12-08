@@ -121,6 +121,22 @@ class DisputeCreate(_Strict):
         return v
 
 
+class PriorTransaction(_Strict):
+    transaction_id: Annotated[
+        str, StringConstraints(min_length=1, max_length=64, strip_whitespace=True)
+    ]
+    date: date
+    ip_address: str | None = Field(default=None, max_length=64)
+    device_id: str | None = Field(default=None, max_length=128)
+    account_id: str | None = Field(default=None, max_length=128)
+    shipping_address: str | None = Field(default=None, max_length=500)
+    undisputed: bool = True
+
+
+class PriorTransactionsIn(_Strict):
+    prior_transactions: list[PriorTransaction] = Field(max_length=25)
+
+
 class EvidenceOut(_Out):
     id: uuid.UUID
     category: EvidenceCategory
@@ -190,6 +206,26 @@ class DisputePage(BaseModel):
 class ClassifyIn(_Strict):
     category: DisputeCategory
     note: str | None = Field(default=None, max_length=1000)
+
+
+# --- evidence validation ----------------------------------------------------------------------
+class RequirementOut(BaseModel):
+    code: str
+    description: str
+    category: str
+    kind: str
+    weight: int
+    satisfied: bool
+    detail: str
+
+
+class ValidationOut(BaseModel):
+    passed: bool
+    score: int
+    max_score: int
+    summary: str
+    satisfied: list[RequirementOut]
+    missing: list[RequirementOut]
 
 
 # --- reason codes / requirements ----------------------------------------------------------------

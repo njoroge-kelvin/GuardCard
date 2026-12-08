@@ -148,6 +148,16 @@ async def test_list_filters_and_paginates(client, merchant_h, other_h, admin_h):
     ] == 3
 
 
+async def test_mastercard_gets_no_ce3(client, merchant_h):
+    d = await open_dispute(
+        client, merchant_h, MC_PAN, claim={"cardholder_reason": "did_not_authorize"}
+    )
+    v = (await client.get(f"/disputes/{d['id']}/evidence/validate", headers=merchant_h)).json()
+    assert d["reason_code"] == "4837" and not any(
+        x["kind"] == "data_check" for x in v["satisfied"] + v["missing"]
+    )
+
+
 async def test_commit_failure_is_not_reported_as_success(client, merchant_h, monkeypatch):
     import httpx
     from sqlalchemy.ext.asyncio import AsyncSession
