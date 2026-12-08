@@ -29,6 +29,7 @@ from app.models.enums import (
     DisputeState,
     EvidenceCategory,
     Network,
+    RequirementKind,
     Role,
 )
 
@@ -160,6 +161,35 @@ class ReasonCodeMapping(Base):
     reason_code: Mapped[ReasonCode] = relationship(lazy="joined")
 
 
+class EvidenceRequirement(Base):
+    """One line of a network evidence checklist (incl. Compelling Evidence 3.0 baseline).
+
+    Legal/compliance must sign off on the exact wording and thresholds before production use.
+    """
+
+    __tablename__ = "evidence_requirements"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    code: Mapped[str] = mapped_column(String(80), unique=True)
+    description: Mapped[str] = mapped_column(Text)
+    network: Mapped[Network] = mapped_column(_enum(Network, "network"))
+    category: Mapped[str] = mapped_column(
+        String(60)
+    )  # e.g. prior_history, device_fingerprint, delivery
+    weight: Mapped[int] = mapped_column(Integer, default=1)
+    kind: Mapped[RequirementKind] = mapped_column(_enum(RequirementKind, "kind"))
+    evidence_category: Mapped[EvidenceCategory | None] = mapped_column(
+        _enum(EvidenceCategory, "evidence_category"), nullable=True
+    )  # for kind=document
+    check_name: Mapped[str | None] = mapped_column(String(60), nullable=True)  # for kind=data_check
+    # Scope: only applies to disputes with this reason code / category (NULL = any).
+    reason_code: Mapped[str | None] = mapped_column(String(10), nullable=True)
+    dispute_category: Mapped[DisputeCategory | None] = mapped_column(
+        _enum(DisputeCategory, "dispute_category"), nullable=True
+    )
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+
+
 class Dispute(Base, TimestampMixin):
     __tablename__ = "disputes"
     __table_args__ = (
@@ -287,6 +317,7 @@ __all__ = [
     "Dispute",
     "DisputeStateHistory",
     "Evidence",
+    "EvidenceRequirement",
     "Merchant",
     "ReasonCode",
     "ReasonCodeMapping",

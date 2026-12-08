@@ -229,3 +229,17 @@ class ResolvedReasonCodeOut(BaseModel):
     needs_manual_review: bool
     note: str | None
     checklist_codes: list[str]
+
+
+class EvidenceRequirementOut(_Out):
+    code: str
+    description: str
+    network: Network
+    category: str
+    weight: int
+    kind: str
+    evidence_category: EvidenceCategory | None
+    check_name: str | None
+    reason_code: str | None
+    dispute_category: DisputeCategory | None
+    is_active: bool

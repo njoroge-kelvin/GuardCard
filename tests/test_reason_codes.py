@@ -53,6 +53,22 @@ async def test_headline_mappings_from_readme():
     assert not v.needs_manual_review and not m.needs_manual_review
 
 
+@pytest.mark.parametrize("network", list(Network))
+@pytest.mark.parametrize("category", list(C))
+async def test_every_category_resolves_on_both_networks(network, category):
+    r = await resolve(network, category)
+    assert r.reason_code is not None and not r.needs_manual_review and r.checklist_codes
+
+
+async def test_engine_returns_the_evidence_checklist_reference():
+    r = await resolve(Network.VISA, C.FRAUD_NO_AUTH_CARD_ABSENT)
+    assert (
+        "VISA_CE3_PRIOR_TXN_MATCH" in r.checklist_codes
+    )  # reason 10.4 carries the CE 3.0 requirement
+    r = await resolve(Network.VISA, C.PRODUCT_NOT_RECEIVED)
+    assert "VISA_CE3_PRIOR_TXN_MATCH" not in r.checklist_codes and r.checklist_codes
+
+
 async def test_unclassified_dispute_needs_manual_review_not_a_silent_default():
     r = await resolve(Network.VISA, None)
     assert r.reason_code is None and r.needs_manual_review and "classified" in r.note

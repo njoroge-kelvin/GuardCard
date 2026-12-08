@@ -10,7 +10,9 @@ licensed network documentation before production use.
 """
 
 from app.models.enums import DisputeCategory as C
+from app.models.enums import EvidenceCategory as E
 from app.models.enums import Network as N
+from app.models.enums import RequirementKind
 
 # (network, code, description, category, required_evidence_hint)
 REASON_CODES: list[tuple[str, str, str, str, str]] = [
@@ -348,12 +350,94 @@ MAPPINGS: list[tuple[str, str, str]] = [
     for cat, code in table.items()
 ]
 
+# dispute category -> (accepted evidence categories, requirement category label)
+_DOCUMENT_REQUIREMENTS: dict[C, tuple[str, list[E]]] = {
+    C.FRAUD_NO_AUTH_CARD_ABSENT: (
+        "authorization",
+        [
+            E.AUTHORIZATION_RECORD,
+            E.PRIOR_TRANSACTION_HISTORY,
+            E.DIGITAL_ACCESS_LOG,
+            E.SHIPPING_PROOF,
+        ],
+    ),
+    C.FRAUD_NO_AUTH_CARD_PRESENT: (
+        "authorization",
+        [E.RECEIPT, E.AUTHORIZATION_RECORD],
+    ),
+    C.FRAUD_COUNTERFEIT_EMV_LIABILITY_SHIFT: (
+        "authorization",
+        [E.AUTHORIZATION_RECORD, E.RECEIPT],
+    ),
+    C.FRAUD_NOT_RECOGNIZED: (
+        "purchase_proof",
+        [E.RECEIPT, E.INVOICE, E.CUSTOMER_COMMUNICATION, E.AUTHORIZATION_RECORD],
+    ),
+    C.PRODUCT_NOT_RECEIVED: (
+        "delivery",
+        [E.SHIPPING_PROOF, E.DELIVERY_SIGNATURE, E.DIGITAL_ACCESS_LOG],
+    ),
+    C.PRODUCT_NOT_AS_DESCRIBED: (
+        "terms_and_policies",
+        [E.TERMS_AND_POLICIES, E.CUSTOMER_COMMUNICATION, E.INVOICE],
+    ),
+    C.SUBSCRIPTION_CANCELLED: (
+        "cancellation",
+        [E.TERMS_AND_POLICIES, E.DIGITAL_ACCESS_LOG, E.CUSTOMER_COMMUNICATION],
+    ),
+    C.CREDIT_NOT_PROCESSED: ("refund", [E.REFUND_RECORD, E.TERMS_AND_POLICIES]),
+    C.DUPLICATE_PROCESSING: ("purchase_proof", [E.RECEIPT, E.INVOICE]),
+    C.INCORRECT_AMOUNT: ("purchase_proof", [E.RECEIPT, E.INVOICE]),
+    C.LATE_PRESENTMENT: ("authorization", [E.AUTHORIZATION_RECORD, E.RECEIPT]),
+    C.NO_AUTHORIZATION: ("authorization", [E.AUTHORIZATION_RECORD]),
+}
+
+# dict rows for EvidenceRequirement
+EVIDENCE_REQUIREMENTS: list[dict] = []
+for _net in (N.VISA, N.MASTERCARD):
+    for _cat, (_label, _accepted) in _DOCUMENT_REQUIREMENTS.items():
+        for _ev in _accepted:
+            EVIDENCE_REQUIREMENTS.append(
+                {
+                    "code": f"DOC_{_net.value.upper()}_{_cat.value.upper()}_{_ev.value.upper()}",
+                    "description": f"Uploaded {_ev.value.replace('_', ' ')} supporting a '{_cat.value.replace('_', ' ')}' defence.",
+                    "network": _net.value,
+                    "category": _label,
+                    "weight": 1,
+                    "kind": "document",
+                    "evidence_category": _ev.value,
+                    "check_name": None,
+                    "reason_code": None,
+                    "dispute_category": _cat.value,
+                }
+            )
+
+# Visa Compelling Evidence 3.0 (reason 10.4 only). Mastercard has no formally named CE 3.0.
+EVIDENCE_REQUIREMENTS.append(
+    {
+        "code": "VISA_CE3_PRIOR_TXN_MATCH",
+        "description": (
+            ">= 2 prior undisputed transactions, 120-365 days before the disputed one, each matching it on "
+            ">= 2 of IP address / device ID / account ID / shipping address (one of them IP or device; "
+            "shipping address too for physical goods)."
+        ),
+        "network": "visa",
+        "category": "prior_history",
+        "weight": 100,
+        "kind": "data_check",
+        "evidence_category": None,
+        "check_name": "ce3_prior_transactions",
+        "reason_code": "10.4",
+        "dispute_category": None,
+    }
+)
+
 
 async def seed_reference_data(db) -> None:
     """Idempotently insert reference data (used by tests and as a manual bootstrap)."""
     from sqlalchemy import select
 
-    from app.models.models import ReasonCode, ReasonCodeMapping
+    from app.models.models import EvidenceRequirement, ReasonCode, ReasonCodeMapping
 
     existing = {
         (r.network.value, r.code): r for r in (await db.execute(select(ReasonCode))).scalars()
@@ -381,6 +465,24 @@ async def seed_reference_data(db) -> None:
                     network=N(net),
                     dispute_category=C(cat),
                     reason_code_id=existing[(net, code)].id,
+                )
+            )
+    have_req = set((await db.execute(select(EvidenceRequirement.code))).scalars())
+    for row in EVIDENCE_REQUIREMENTS:
+        if row["code"] not in have_req:
+            db.add(
+                EvidenceRequirement(
+                    **{
+                        **row,
+                        "network": N(row["network"]),
+                        "kind": RequirementKind(row["kind"]),
+                        "evidence_category": E(row["evidence_category"])
+                        if row["evidence_category"]
+                        else None,
+                        "dispute_category": C(row["dispute_category"])
+                        if row["dispute_category"]
+                        else None,
+                    }
                 )
             )
     await db.flush()

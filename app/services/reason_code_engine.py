@@ -11,7 +11,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.enums import DisputeCategory, Network
-from app.models.models import ReasonCode, ReasonCodeMapping
+from app.models.models import EvidenceRequirement, ReasonCode, ReasonCodeMapping
 
 
 @dataclass
@@ -51,7 +51,28 @@ async def resolve_reason_code(
             f"{network.value} reason code {mapping.reason_code.code} is inactive; remap '{category.value}'",
         )
     resolved = ResolvedReasonCode(mapping.reason_code, False)
+    resolved.checklist_codes = await _checklist(db, network, category, mapping.reason_code.code)
     return resolved
+
+
+async def _checklist(
+    db: AsyncSession, network: Network, category: DisputeCategory, reason_code: str
+) -> tuple[str, ...]:
+    reqs = (
+        await db.execute(
+            select(EvidenceRequirement.code)
+            .where(
+                EvidenceRequirement.network == network,
+                EvidenceRequirement.is_active.is_(True),
+                (EvidenceRequirement.reason_code.is_(None))
+                | (EvidenceRequirement.reason_code == reason_code),
+                (EvidenceRequirement.dispute_category.is_(None))
+                | (EvidenceRequirement.dispute_category == category),
+            )
+            .order_by(EvidenceRequirement.code)
+        )
+    ).scalars()
+    return tuple(reqs)
 
 
 async def list_reason_codes(

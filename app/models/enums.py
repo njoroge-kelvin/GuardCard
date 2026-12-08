@@ -63,3 +63,10 @@ class EvidenceCategory(str, enum.Enum):
     PRIOR_TRANSACTION_HISTORY = "prior_transaction_history"
     REFUND_RECORD = "refund_record"
     OTHER = "other"
+
+
+class RequirementKind(str, enum.Enum):
+    DOCUMENT = "document"  # satisfied by an uploaded file in `evidence_category`
+    DATA_CHECK = (
+        "data_check"  # satisfied by a programmatic check over structured data (`check_name`)
+    )

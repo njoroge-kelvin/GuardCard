@@ -6,8 +6,9 @@ from sqlalchemy.exc import IntegrityError
 
 from app.api.deps import DB, AdminUser, CurrentUser
 from app.models.enums import DisputeCategory, Network
-from app.models.models import ReasonCode, ReasonCodeMapping
+from app.models.models import EvidenceRequirement, ReasonCode, ReasonCodeMapping
 from app.schemas.schemas import (
+    EvidenceRequirementOut,
     MappingIn,
     ReasonCodeCreate,
     ReasonCodeOut,
@@ -156,3 +157,25 @@ async def set_mapping(body: MappingIn, db: DB, admin: AdminUser) -> ResolvedReas
         note=r.note,
         checklist_codes=list(r.checklist_codes),
     )
+
+
+@router.get(
+    "/evidence-requirements",
+    response_model=list[EvidenceRequirementOut],
+    summary="List the evidence checklist",
+)
+async def list_requirements(
+    db: DB,
+    _: CurrentUser,
+    network: Network | None = None,
+    reason_code: str | None = None,
+) -> list[EvidenceRequirement]:
+    q = select(EvidenceRequirement).order_by(EvidenceRequirement.code)
+    if network:
+        q = q.where(EvidenceRequirement.network == network)
+    if reason_code:
+        q = q.where(
+            (EvidenceRequirement.reason_code.is_(None))
+            | (EvidenceRequirement.reason_code == reason_code)
+        )
+    return list((await db.execute(q)).scalars())
