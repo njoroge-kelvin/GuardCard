@@ -2,7 +2,7 @@ from typing import Any
 
 from fastapi import APIRouter
 
-from app.api.endpoints import admin, auth, reason_codes, tokens
+from app.api.endpoints import admin, auth, disputes, reason_codes, tokens
 
 api_router = APIRouter()
 
@@ -21,6 +21,15 @@ async def health_check() -> dict[str, str]:
 
 api_router.include_router(auth.router, prefix="/auth", tags=["auth"], responses=_COMMON)
 api_router.include_router(tokens.router, tags=["tokenization"], responses=_COMMON)
+api_router.include_router(
+    disputes.router,
+    tags=["disputes"],
+    responses={
+        **_COMMON,
+        403: {"description": "Not permitted"},
+        404: {"description": "Not found (or belongs to another merchant)"},
+    },
+)
 api_router.include_router(reason_codes.router, tags=["reason codes"], responses=_COMMON)
 api_router.include_router(
     admin.router,

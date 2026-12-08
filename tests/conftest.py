@@ -102,3 +102,24 @@ async def tokenize(client, headers, pan=VISA_PAN, month=12, year=2099) -> str:
     )
     assert r.status_code in (200, 201), r.text
     return r.json()["token"]
+
+
+def dispute_body(token: str, **over) -> dict:
+    body = {
+        "card_token": token,
+        "transaction_id": "txn_1001",
+        "transaction_date": "2026-06-01",
+        "amount_minor": 12500,
+        "currency": "usd",
+        "claim": {"cardholder_reason": "did_not_receive"},
+        "description": "Customer says the parcel never arrived",
+    }
+    body.update(over)
+    return body
+
+
+async def open_dispute(client, headers, pan=VISA_PAN, **over) -> dict:
+    token = await tokenize(client, headers, pan)
+    r = await client.post("/disputes", json=dispute_body(token, **over), headers=headers)
+    assert r.status_code == 201, r.text
+    return r.json()

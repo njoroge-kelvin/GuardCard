@@ -77,3 +77,19 @@ def test_classifier_is_pluggable():
         assert get_classifier().classify(ClaimFacts(R.OTHER)) == C.LATE_PRESENTMENT
     finally:
         set_classifier(original)
+
+
+async def test_dispute_creation_uses_the_pluggable_classifier(client, merchant_h):
+    from tests.conftest import open_dispute
+
+    class AlwaysLate:
+        def classify(self, claim):
+            return C.LATE_PRESENTMENT
+
+    original = get_classifier()
+    try:
+        set_classifier(AlwaysLate())
+        d = await open_dispute(client, merchant_h)
+    finally:
+        set_classifier(original)
+    assert d["category"] == "late_presentment" and d["reason_code"] == "12.1"

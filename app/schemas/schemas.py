@@ -1,15 +1,20 @@
 import uuid
-from datetime import datetime
+from datetime import date, datetime
+from typing import Annotated, Any
 
 from pydantic import (
     BaseModel,
     ConfigDict,
     EmailStr,
     Field,
+    StringConstraints,
+    field_validator,
 )
 
 from app.models.enums import (
+    CardholderReason,
     DisputeCategory,
+    DisputeState,
     Network,
     Role,
 )
@@ -70,6 +75,109 @@ class CardTokenOut(_Out):
     bin: str
     last4: str
     created_at: datetime
+
+
+# --- disputes -------------------------------------------------------------------------------
+class ClaimIn(_Strict):
+    """What the cardholder claimed. The classifier turns this into a dispute category."""
+
+    cardholder_reason: CardholderReason
+    card_present: bool | None = Field(default=None, description="Was the card physically present?")
+    chip_read: bool | None = Field(
+        default=None, description="Was the chip read (EMV) for a card-present sale?"
+    )
+    notes: str | None = Field(default=None, max_length=2000)
+
+
+class TransactionSignals(_Strict):
+    ip_address: str | None = Field(default=None, max_length=64)
+    device_id: str | None = Field(default=None, max_length=128)
+    account_id: str | None = Field(default=None, max_length=128)
+    shipping_address: str | None = Field(default=None, max_length=500)
+    is_physical_goods: bool = False
+
+
+class DisputeCreate(_Strict):
+    card_token: str = Field(max_length=64)
+    transaction_id: Annotated[
+        str, StringConstraints(min_length=1, max_length=64, strip_whitespace=True)
+    ]
+    transaction_date: date
+    amount_minor: int = Field(gt=0, le=10**12, description="Amount in minor units (e.g. cents)")
+    currency: Annotated[
+        str,
+        StringConstraints(min_length=3, max_length=3, to_upper=True, pattern=r"^[A-Za-z]{3}$"),
+    ]
+    claim: ClaimIn
+    description: str | None = Field(default=None, max_length=2000)
+    transaction_signals: TransactionSignals = Field(default_factory=TransactionSignals)
+
+    @field_validator("transaction_date")
+    @classmethod
+    def _not_future(cls, v: date) -> date:
+        if v > date.today():
+            raise ValueError("transaction_date cannot be in the future")
+        return v
+
+
+class StateHistoryOut(_Out):
+    id: uuid.UUID
+    from_state: DisputeState | None
+    to_state: DisputeState
+    actor_id: uuid.UUID
+    reason: str | None
+    created_at: datetime
+
+
+class DisputeOut(_Out):
+    id: uuid.UUID
+    merchant_id: uuid.UUID
+    card_token: str
+    card_last4: str
+    network: Network
+    category: DisputeCategory | None
+    reason_code: str | None
+    reason_description: str | None
+    needs_manual_review: bool
+    claim: dict[str, Any]
+    transaction_id: str
+    transaction_date: date
+    amount_minor: int
+    currency: str
+    description: str | None
+    transaction_signals: dict[str, Any]
+    prior_transactions: list[Any]
+    state: DisputeState
+    response_due_at: datetime
+    resolved_at: datetime | None
+    created_at: datetime
+    updated_at: datetime
+    state_history: list[StateHistoryOut]
+
+
+class DisputeSummary(_Out):
+    id: uuid.UUID
+    merchant_id: uuid.UUID
+    network: Network
+    category: DisputeCategory | None
+    needs_manual_review: bool
+    amount_minor: int
+    currency: str
+    state: DisputeState
+    response_due_at: datetime
+    created_at: datetime
+
+
+class DisputePage(BaseModel):
+    items: list[DisputeSummary]
+    total: int
+    limit: int
+    offset: int
+
+
+class ClassifyIn(_Strict):
+    category: DisputeCategory
+    note: str | None = Field(default=None, max_length=1000)
 
 
 # --- reason codes / requirements ----------------------------------------------------------------
