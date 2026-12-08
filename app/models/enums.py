@@ -49,3 +49,17 @@ class CardholderReason(str, enum.Enum):
     CHARGED_TOO_LATE = "charged_too_late"
     NO_AUTHORIZATION_CODE = "no_authorization_code"
     OTHER = "other"
+
+
+class EvidenceCategory(str, enum.Enum):
+    RECEIPT = "receipt"
+    INVOICE = "invoice"
+    SHIPPING_PROOF = "shipping_proof"  # carrier tracking / proof of delivery
+    DELIVERY_SIGNATURE = "delivery_signature"
+    DIGITAL_ACCESS_LOG = "digital_access_log"  # downloads, logins, usage logs
+    CUSTOMER_COMMUNICATION = "customer_communication"
+    AUTHORIZATION_RECORD = "authorization_record"  # AVS/CVV result, 3DS, auth log
+    TERMS_AND_POLICIES = "terms_and_policies"  # refund / cancellation policy, T&Cs
+    PRIOR_TRANSACTION_HISTORY = "prior_transaction_history"
+    REFUND_RECORD = "refund_record"
+    OTHER = "other"

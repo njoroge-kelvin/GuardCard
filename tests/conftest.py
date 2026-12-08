@@ -1,5 +1,6 @@
 import base64
 import os
+import shutil
 import tempfile
 import uuid
 
@@ -14,10 +15,13 @@ os.environ.update(
     ENCRYPTION_KEYS="v1:" + base64.b64encode(b"\x01" * 32).decode(),
     ENCRYPTION_ACTIVE_KEY_ID="v1",
     FINGERPRINT_KEY=base64.b64encode(b"\x02" * 32).decode(),
+    EVIDENCE_LOCAL_DIR=f"{_tmp}/evidence",
+    EVIDENCE_MAX_FILE_BYTES="100000",
     BACKEND_CORS_ORIGINS="http://localhost",
 )
 
 import httpx
+import pytest
 import pytest_asyncio
 
 from app.core.security import create_access_token, hash_password
@@ -31,10 +35,12 @@ from app.seed.reference_data import seed_reference_data
 PASSWORD = "correct horse battery staple"
 VISA_PAN = "4111 1111 1111 1111"
 MC_PAN = "5555555555554444"
+PDF = b"%PDF-1.4\n%fake receipt\n"
 
 
 @pytest_asyncio.fixture(autouse=True)
 async def _db():
+    shutil.rmtree(os.environ["EVIDENCE_LOCAL_DIR"], ignore_errors=True)
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.drop_all)
         await conn.run_sync(Base.metadata.create_all)
@@ -123,3 +129,17 @@ async def open_dispute(client, headers, pan=VISA_PAN, **over) -> dict:
     r = await client.post("/disputes", json=dispute_body(token, **over), headers=headers)
     assert r.status_code == 201, r.text
     return r.json()
+
+
+async def upload(client, h, dispute_id, category="shipping_proof", name="receipt.pdf", data=PDF):
+    return await client.post(
+        f"/disputes/{dispute_id}/evidence",
+        headers=h,
+        data={"category": category},
+        files={"file": (name, data, "application/pdf")},
+    )
+
+
+@pytest.fixture
+def pdf() -> bytes:
+    return PDF

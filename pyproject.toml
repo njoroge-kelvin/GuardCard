@@ -25,6 +25,7 @@ test = [
     "pytest-asyncio",
     "httpx",
     "aiosqlite",
+    "moto[s3]",
 ]
 
 [build-system]

@@ -12,6 +12,7 @@ from sqlalchemy import (
     Enum,
     ForeignKey,
     Index,
+    Integer,
     LargeBinary,
     String,
     Text,
@@ -26,6 +27,7 @@ from app.db.base import Base
 from app.models.enums import (
     DisputeCategory,
     DisputeState,
+    EvidenceCategory,
     Network,
     Role,
 )
@@ -205,6 +207,9 @@ class Dispute(Base, TimestampMixin):
         order_by="DisputeStateHistory.created_at",
         lazy="selectin",
     )
+    evidence: Mapped[list["Evidence"]] = relationship(
+        back_populates="dispute", order_by="Evidence.uploaded_at", lazy="selectin"
+    )
 
 
 class DisputeStateHistory(Base):
@@ -223,6 +228,32 @@ class DisputeStateHistory(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
     dispute: Mapped[Dispute] = relationship(back_populates="state_history")
+
+
+class Evidence(Base):
+    __tablename__ = "evidence"
+    __table_args__ = (
+        UniqueConstraint("dispute_id", "file_hash", name="uq_evidence_dispute_file_hash"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    dispute_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("disputes.id"), index=True)
+    uploaded_by: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"))
+    category: Mapped[EvidenceCategory] = mapped_column(_enum(EvidenceCategory, "category"))
+    original_filename: Mapped[str] = mapped_column(String(255))
+    file_type: Mapped[str] = mapped_column(
+        String(100), comment="MIME type detected from content, not client-declared"
+    )
+    size_bytes: Mapped[int] = mapped_column(Integer)
+    file_hash: Mapped[str] = mapped_column(String(64), comment="SHA-256 of the plaintext file")
+    storage_key: Mapped[str] = mapped_column(String(128), unique=True)  # opaque, never user-derived
+
+    enc_key_id: Mapped[str] = mapped_column(String(64), index=True)
+    enc_wrapped_dek: Mapped[bytes] = mapped_column(LargeBinary)
+    enc_nonce: Mapped[bytes] = mapped_column(LargeBinary)
+    uploaded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+    dispute: Mapped[Dispute] = relationship(back_populates="evidence")
 
 
 class AuditLog(Base):
@@ -255,6 +286,7 @@ __all__ = [
     "CardToken",
     "Dispute",
     "DisputeStateHistory",
+    "Evidence",
     "Merchant",
     "ReasonCode",
     "ReasonCodeMapping",

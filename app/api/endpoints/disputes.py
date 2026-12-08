@@ -1,11 +1,16 @@
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Annotated
+from urllib.parse import quote
 
 from fastapi import (
     APIRouter,
+    File,
+    Form,
     HTTPException,
     Query,
+    Response,
+    UploadFile,
     status,
 )
 from sqlalchemy import func, select
@@ -13,24 +18,29 @@ from sqlalchemy.exc import IntegrityError
 
 from app.api.deps import DB, AdminUser, CurrentUser, MerchantUser, load_dispute
 from app.core.config import settings
+from app.core.crypto import CryptoError
 from app.models.enums import (
     DisputeCategory,
     DisputeState,
+    EvidenceCategory,
     Network,
     Role,
 )
-from app.models.models import Dispute, DisputeStateHistory
+from app.models.models import Dispute, DisputeStateHistory, Evidence
 from app.schemas.schemas import (
     ClassifyIn,
     DisputeCreate,
     DisputeOut,
     DisputePage,
     DisputeSummary,
+    EvidenceOut,
     StateHistoryOut,
 )
+from app.services import evidence as evidence_service
 from app.services import reason_code_engine, tokenizer_engine
 from app.services.audit import audit
 from app.services.dispute_classifier import ClaimFacts, get_classifier
+from app.services.storage import StorageError
 
 router = APIRouter()
 
@@ -59,6 +69,7 @@ def _out(d: Dispute) -> DisputeOut:
         resolved_at=d.resolved_at,
         created_at=d.created_at,
         updated_at=d.updated_at,
+        evidence=[EvidenceOut.model_validate(e) for e in d.evidence],
         state_history=[StateHistoryOut.model_validate(h) for h in d.state_history],
     )
 
@@ -212,3 +223,66 @@ async def classify_dispute(
     )
     await db.flush()
     return _out(await load_dispute(db, admin, dispute.id))
+
+
+@router.post(
+    "/disputes/{dispute_id}/evidence",
+    response_model=EvidenceOut,
+    status_code=status.HTTP_201_CREATED,
+    summary="Upload an evidence file",
+)
+async def upload_evidence(
+    dispute_id: uuid.UUID,
+    db: DB,
+    user: CurrentUser,
+    category: Annotated[EvidenceCategory, Form()],
+    file: Annotated[UploadFile, File()],
+) -> Evidence:
+    """Allowed: PDF, PNG, JPEG, TIFF, TXT, CSV up to `EVIDENCE_MAX_FILE_BYTES`. Type is detected from the content,
+    the file is malware-scanned, SHA-256 hashed and encrypted before storage. Identical files are rejected (409)."""
+    dispute = await load_dispute(db, user, dispute_id, lock=True)
+    # Read one byte past the limit so oversized uploads are detected without buffering them whole.
+    data = await file.read(settings.EVIDENCE_MAX_FILE_BYTES + 1)
+    try:
+        evidence = await evidence_service.add_evidence(
+            db, dispute, user, category, file.filename or "upload", data
+        )
+    except evidence_service.EvidenceError as e:
+        raise HTTPException(e.status_code, str(e)) from None
+    audit(
+        db,
+        user,
+        "evidence.upload",
+        "evidence",
+        evidence.id,
+        dispute_id=dispute.id,
+        category=category.value,
+    )
+    return evidence
+
+
+@router.get(
+    "/disputes/{dispute_id}/evidence/{evidence_id}/download",
+    summary="Download an evidence file",
+)
+async def download_evidence(
+    dispute_id: uuid.UUID, evidence_id: uuid.UUID, db: DB, user: CurrentUser
+) -> Response:
+    dispute = await load_dispute(db, user, dispute_id)
+    evidence = next((e for e in dispute.evidence if e.id == evidence_id), None)
+    if evidence is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Evidence not found")
+    try:
+        data = await evidence_service.read_evidence(evidence)
+    except (StorageError, CryptoError):
+        raise HTTPException(
+            status.HTTP_500_INTERNAL_SERVER_ERROR, "Evidence could not be retrieved"
+        ) from None
+    audit(db, user, "evidence.download", "evidence", evidence.id, dispute_id=dispute.id)
+    return Response(
+        content=data,
+        media_type=evidence.file_type,
+        headers={
+            "Content-Disposition": f"attachment; filename*=UTF-8''{quote(evidence.original_filename)}"
+        },
+    )

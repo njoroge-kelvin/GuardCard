@@ -42,6 +42,21 @@ class Settings(BaseSettings):
     # Days a merchant has to respond after a dispute is opened (network deadlines vary).
     DISPUTE_RESPONSE_DAYS: int = 30
 
+    # --- Evidence storage --------------------------------------------------
+    EVIDENCE_STORAGE_BACKEND: Literal["local", "s3"] = "local"
+    EVIDENCE_LOCAL_DIR: str = "./data/evidence"
+    EVIDENCE_S3_BUCKET: str = ""
+    EVIDENCE_S3_PREFIX: str = "evidence/"
+    EVIDENCE_S3_ENDPOINT_URL: str | None = None  # e.g. MinIO / localstack
+    EVIDENCE_MAX_FILE_BYTES: int = 4 * 1024 * 1024  # per file
+    EVIDENCE_MAX_FILES_PER_DISPUTE: int = 50
+    # Malware scanning of uploads via ClamAV (clamd INSTREAM over TCP). When CLAMAV_HOST is unset only the
+    # built-in checks (EICAR test signature) run. With CLAMAV_FAIL_CLOSED an unreachable scanner rejects uploads.
+    CLAMAV_HOST: str | None = None
+    CLAMAV_PORT: int = 3310
+    CLAMAV_TIMEOUT_SECONDS: float = 10.0
+    CLAMAV_FAIL_CLOSED: bool = True
+
     @property
     def cors_origins(self) -> list[str]:
         if self.BACKEND_CORS_ORIGINS == "*":

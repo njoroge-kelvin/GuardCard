@@ -15,6 +15,7 @@ from app.models.enums import (
     CardholderReason,
     DisputeCategory,
     DisputeState,
+    EvidenceCategory,
     Network,
     Role,
 )
@@ -120,6 +121,16 @@ class DisputeCreate(_Strict):
         return v
 
 
+class EvidenceOut(_Out):
+    id: uuid.UUID
+    category: EvidenceCategory
+    original_filename: str
+    file_type: str
+    size_bytes: int
+    file_hash: str
+    uploaded_at: datetime
+
+
 class StateHistoryOut(_Out):
     id: uuid.UUID
     from_state: DisputeState | None
@@ -152,6 +163,7 @@ class DisputeOut(_Out):
     resolved_at: datetime | None
     created_at: datetime
     updated_at: datetime
+    evidence: list[EvidenceOut]
     state_history: list[StateHistoryOut]
 
 
