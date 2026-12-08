@@ -11,6 +11,13 @@ class Network(str, enum.Enum):
     MASTERCARD = "mastercard"
 
 
+class DisputeState(str, enum.Enum):
+    OPEN = "open"
+    UNDER_REVIEW = "under_review"
+    WON = "won"
+    LOST = "lost"
+
+
 class DisputeCategory(str, enum.Enum):
     """What the dispute is about, independent of card network. Produced by the classifier."""
 

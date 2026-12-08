@@ -1,14 +1,17 @@
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from typing import Any
 
 from sqlalchemy import (
     JSON,
+    BigInteger,
     Boolean,
     CheckConstraint,
+    Date,
     DateTime,
     Enum,
     ForeignKey,
+    Index,
     LargeBinary,
     String,
     Text,
@@ -22,6 +25,7 @@ from app.db.audit_triggers import AUDIT_LOG_IMMUTABLE_DDL
 from app.db.base import Base
 from app.models.enums import (
     DisputeCategory,
+    DisputeState,
     Network,
     Role,
 )
@@ -154,6 +158,73 @@ class ReasonCodeMapping(Base):
     reason_code: Mapped[ReasonCode] = relationship(lazy="joined")
 
 
+class Dispute(Base, TimestampMixin):
+    __tablename__ = "disputes"
+    __table_args__ = (
+        Index("ix_disputes_merchant_id_state", "merchant_id", "state"),
+        UniqueConstraint("merchant_id", "transaction_id", name="uq_disputes_merchant_transaction"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    merchant_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("merchants.id"), index=True)
+    card_token_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("card_tokens.id"), index=True)
+
+    network: Mapped[Network] = mapped_column(_enum(Network, "network"))
+    # NULL category / reason code + needs_manual_review: the classifier or reason-code engine could not
+    # decide. An administrator must classify the dispute before it can be submitted.
+    category: Mapped[DisputeCategory | None] = mapped_column(
+        _enum(DisputeCategory, "category"), nullable=True, index=True
+    )
+    reason_code_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("reason_codes.id"), nullable=True
+    )
+    needs_manual_review: Mapped[bool] = mapped_column(Boolean, default=False)
+    # {cardholder_reason, card_present, chip_read, notes} as submitted by the merchant
+    claim: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+
+    transaction_id: Mapped[str] = mapped_column(String(64))
+    transaction_date: Mapped[date] = mapped_column(Date)
+    amount_minor: Mapped[int] = mapped_column(BigInteger)  # minor units (cents), avoids float money
+    currency: Mapped[str] = mapped_column(String(3))
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # ip_address, device_id, account_id, shipping_address, is_physical_goods
+    transaction_signals: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    # [{transaction_id, date, ip_address, device_id, account_id, shipping_address, undisputed}]
+    prior_transactions: Mapped[list[Any]] = mapped_column(JSON, default=list)
+
+    state: Mapped[DisputeState] = mapped_column(
+        _enum(DisputeState, "state"), default=DisputeState.OPEN, index=True
+    )
+    response_due_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    card_token: Mapped[CardToken] = relationship(lazy="joined")
+    reason_code: Mapped[ReasonCode | None] = relationship(lazy="joined")
+    state_history: Mapped[list["DisputeStateHistory"]] = relationship(
+        back_populates="dispute",
+        order_by="DisputeStateHistory.created_at",
+        lazy="selectin",
+    )
+
+
+class DisputeStateHistory(Base):
+    """Append-only history of every state transition (the dispute audit trail)."""
+
+    __tablename__ = "dispute_state_history"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    dispute_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("disputes.id"), index=True)
+    from_state: Mapped[DisputeState | None] = mapped_column(
+        _enum(DisputeState, "from_state"), nullable=True
+    )
+    to_state: Mapped[DisputeState] = mapped_column(_enum(DisputeState, "to_state"))
+    actor_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"))
+    reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+    dispute: Mapped[Dispute] = relationship(back_populates="state_history")
+
+
 class AuditLog(Base):
     """Append-only security audit trail. Must never contain PANs or secrets.
 
@@ -182,6 +253,8 @@ for _ddl in AUDIT_LOG_IMMUTABLE_DDL:
 __all__ = [
     "AuditLog",
     "CardToken",
+    "Dispute",
+    "DisputeStateHistory",
     "Merchant",
     "ReasonCode",
     "ReasonCodeMapping",

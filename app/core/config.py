@@ -39,6 +39,9 @@ class Settings(BaseSettings):
     # encryption keys: it must never be derivable from, or used as, an encryption key.
     FINGERPRINT_KEY: str = ""
 
+    # Days a merchant has to respond after a dispute is opened (network deadlines vary).
+    DISPUTE_RESPONSE_DAYS: int = 30
+
     @property
     def cors_origins(self) -> list[str]:
         if self.BACKEND_CORS_ORIGINS == "*":
