@@ -7,6 +7,7 @@ from app.api.router import api_router
 from app.core import errors
 from app.core.config import settings
 from app.core.crypto import validate_security_config
+from app.core.logging import configure_logging
 
 
 @asynccontextmanager
@@ -17,6 +18,7 @@ async def lifespan(_: FastAPI):
 
 
 def create_app() -> FastAPI:
+    configure_logging()
     app = FastAPI(
         title=settings.PROJECT_NAME,
         description="Compliance-first chargeback and dispute management API.",

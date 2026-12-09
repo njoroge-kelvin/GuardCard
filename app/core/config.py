@@ -42,6 +42,9 @@ class Settings(BaseSettings):
     # Days a merchant has to respond after a dispute is opened (network deadlines vary).
     DISPUTE_RESPONSE_DAYS: int = 30
 
+    # --- Logging / headers -----------------------------------------------------------
+    LOG_LEVEL: str = "INFO"
+
     # --- Evidence storage --------------------------------------------------
     EVIDENCE_STORAGE_BACKEND: Literal["local", "s3"] = "local"
     EVIDENCE_LOCAL_DIR: str = "./data/evidence"
