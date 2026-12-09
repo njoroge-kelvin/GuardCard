@@ -52,6 +52,8 @@ class Settings(BaseSettings):
 
     # --- Logging / headers -----------------------------------------------------------
     LOG_LEVEL: str = "INFO"
+    # Send Strict-Transport-Security. None = on in production only (TLS is terminated upstream).
+    HSTS_ENABLED: bool | None = None
 
     # --- Evidence storage --------------------------------------------------
     EVIDENCE_STORAGE_BACKEND: Literal["local", "s3"] = "local"
@@ -73,6 +75,10 @@ class Settings(BaseSettings):
         if self.BACKEND_CORS_ORIGINS == "*":
             return ["*"]
         return [origin.strip() for origin in self.BACKEND_CORS_ORIGINS.split(",") if origin.strip()]
+
+    @property
+    def hsts_enabled(self) -> bool:
+        return self.ENVIRONMENT == "production" if self.HSTS_ENABLED is None else self.HSTS_ENABLED
 
 
 settings = Settings()
