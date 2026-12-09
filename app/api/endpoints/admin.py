@@ -3,11 +3,26 @@ import uuid
 from fastapi import APIRouter, HTTPException, status
 
 from app.api.deps import DB, AdminUser
+from app.db.session import AsyncSessionLocal
 from app.models.models import User
-from app.schemas.schemas import UserOut, UserUpdate
+from app.schemas.schemas import KeyRotationOut, UserOut, UserUpdate
 from app.services.audit import audit
+from app.services.key_rotation import rotate_keys
 
 router = APIRouter()
+
+
+@router.post(
+    "/rotate-keys",
+    response_model=KeyRotationOut,
+    summary="Re-wrap all data keys under the active master key",
+)
+async def rotate(db: DB, admin: AdminUser) -> KeyRotationOut:
+    """Run after adding a new key to ENCRYPTION_KEYS and making it active (see docs/KEY_MANAGEMENT.md).
+    Idempotent; only the wrapped data keys change, never the encrypted payloads."""
+    counts = await rotate_keys(AsyncSessionLocal)
+    audit(db, admin, "keys.rotate", "encryption_keys", None, **counts)
+    return KeyRotationOut(**counts)
 
 
 @router.patch(

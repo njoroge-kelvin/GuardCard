@@ -6,6 +6,59 @@ from app.models.enums import Role
 from tests.conftest import make_user, open_dispute
 
 
+async def test_unauthenticated_requests_are_rejected(client):
+    for method, path in [
+        ("get", "/disputes"),
+        ("get", "/tokens"),
+        ("get", "/auth/me"),
+        ("get", "/reason-codes"),
+        ("post", "/admin/rotate-keys"),
+        ("post", "/tokenize"),
+    ]:
+        assert (await getattr(client, method)(path)).status_code == 401, path
+    assert (
+        await client.get("/disputes", headers={"Authorization": "Bearer garbage"})
+    ).status_code == 401
+    assert (await client.get("/health")).status_code == 200
+
+
+async def test_admin_only_endpoints_reject_merchant_users(client, merchant_h, admin_h):
+    calls = [
+        ("post", "/admin/rotate-keys", {}),
+        (
+            "patch",
+            "/admin/users/00000000-0000-0000-0000-000000000000",
+            {"is_active": False},
+        ),
+        (
+            "post",
+            "/reason-codes",
+            {
+                "network": "visa",
+                "code": "99.9",
+                "description": "x",
+                "category": "Fraud",
+            },
+        ),
+        (
+            "put",
+            "/reason-codes/mappings",
+            {
+                "network": "visa",
+                "dispute_category": "late_presentment",
+                "reason_code": "12.1",
+            },
+        ),
+    ]
+    for method, path, body in calls:
+        assert (
+            await getattr(client, method)(path, json=body, headers=merchant_h)
+        ).status_code == 403, path
+        assert (
+            await getattr(client, method)(path, json=body, headers=admin_h)
+        ).status_code != 403, path
+
+
 async def test_merchant_users_cannot_decide_outcomes_but_admins_can(client, merchant_h, admin_h):
     from tests.conftest import upload
 

@@ -286,3 +286,9 @@ class EvidenceRequirementOut(_Out):
     reason_code: str | None
     dispute_category: DisputeCategory | None
     is_active: bool
+
+
+class KeyRotationOut(BaseModel):
+    card_tokens: int
+    evidence: int
+    remaining_on_old_keys: int
