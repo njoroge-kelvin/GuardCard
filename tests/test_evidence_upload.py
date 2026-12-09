@@ -98,6 +98,15 @@ async def test_oversized_request_is_rejected_before_parsing(client, merchant_h):
     assert (await upload(client, merchant_h, did, data=big)).status_code == 413
 
 
+async def test_duplicates_and_post_submission_uploads_are_refused(client, merchant_h):
+    did = (await open_dispute(client, merchant_h))["id"]
+    assert (await upload(client, merchant_h, did)).status_code == 201
+    assert (await upload(client, merchant_h, did)).status_code == 409
+    assert len(glob.glob(os.path.join(settings.EVIDENCE_LOCAL_DIR, "**", "*"), recursive=True)) >= 1
+    await client.patch(f"/disputes/{did}/state", json={"state": "under_review"}, headers=merchant_h)
+    assert (await upload(client, merchant_h, did, data=PDF + b"x")).status_code == 409
+
+
 async def test_per_dispute_file_limit(client, merchant_h, monkeypatch):
     monkeypatch.setattr(settings, "EVIDENCE_MAX_FILES_PER_DISPUTE", 2)
     did = (await open_dispute(client, merchant_h))["id"]

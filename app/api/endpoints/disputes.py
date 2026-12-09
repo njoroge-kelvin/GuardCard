@@ -36,6 +36,7 @@ from app.schemas.schemas import (
     EvidenceOut,
     PriorTransactionsIn,
     RequirementOut,
+    StateChange,
     StateHistoryOut,
     ValidationOut,
 )
@@ -48,6 +49,7 @@ from app.services.evidence_validator import (
     load_requirements,
     validate_evidence,
 )
+from app.services.state_machine import TransitionError, transition_dispute
 from app.services.storage import StorageError
 
 router = APIRouter()
@@ -215,6 +217,52 @@ async def list_disputes(
 )
 async def get_dispute(dispute_id: uuid.UUID, db: DB, user: CurrentUser) -> DisputeOut:
     return _out(await load_dispute(db, user, dispute_id))
+
+
+@router.patch(
+    "/disputes/{dispute_id}/state",
+    response_model=DisputeOut,
+    summary="Move a dispute to a new state",
+    responses={
+        403: {"description": "Role may not perform this transition"},
+        409: {
+            "description": "Transition not allowed from the current state, deadline passed, or manual review pending"
+        },
+        422: {
+            "description": "Submitting (open -> under_review) with evidence that fails validation; body lists what is missing"
+        },
+    },
+)
+async def change_state(
+    dispute_id: uuid.UUID, body: StateChange, db: DB, user: CurrentUser
+) -> DisputeOut:
+    """The only way to change a dispute's state. `under_review` = submit the defence (validated first);
+    `won` / `lost` record the network's decision (administrators only). Every change is stored in the history."""
+    dispute = await load_dispute(
+        db, user, dispute_id, lock=True
+    )  # row lock: concurrent changes serialise
+    previous = dispute.state
+    try:
+        await transition_dispute(db, dispute, body.state, user, body.reason)
+    except TransitionError as e:
+        detail: object = str(e)
+        validation = getattr(e, "validation", None)
+        if validation is not None:
+            detail = {
+                "message": str(e),
+                "validation": _validation_out(validation).model_dump(),
+            }
+        raise HTTPException(e.status_code, detail) from None
+    audit(
+        db,
+        user,
+        "dispute.transition",
+        "dispute",
+        dispute.id,
+        from_state=previous.value,
+        to_state=body.state.value,
+    )
+    return _out(await load_dispute(db, user, dispute.id))
 
 
 @router.post(

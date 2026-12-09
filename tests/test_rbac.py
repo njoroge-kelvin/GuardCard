@@ -1,8 +1,29 @@
+import pytest
 from fastapi import Depends, FastAPI
 
 from app.api.deps import require_role
 from app.models.enums import Role
-from tests.conftest import make_user
+from tests.conftest import make_user, open_dispute
+
+
+async def test_merchant_users_cannot_decide_outcomes_but_admins_can(client, merchant_h, admin_h):
+    from tests.conftest import upload
+
+    d = await open_dispute(client, merchant_h)
+    await upload(client, merchant_h, d["id"])
+    assert (
+        await client.patch(
+            f"/disputes/{d['id']}/state",
+            json={"state": "under_review"},
+            headers=merchant_h,
+        )
+    ).status_code == 200
+    assert (
+        await client.patch(f"/disputes/{d['id']}/state", json={"state": "won"}, headers=merchant_h)
+    ).status_code == 403
+    assert (
+        await client.patch(f"/disputes/{d['id']}/state", json={"state": "won"}, headers=admin_h)
+    ).status_code == 200
 
 
 async def test_admin_without_merchant_cannot_use_merchant_only_actions(client, admin_h):
@@ -40,6 +61,13 @@ async def test_require_role_factory_allows_listed_roles_only():
         assert (await c.get("/either", headers=h(merchant))).status_code == 200
         assert (await c.get("/admin", headers=h(merchant))).status_code == 403
         assert (await c.get("/admin", headers=h(admin))).status_code == 200
+
+
+@pytest.mark.parametrize("role", list(Role))
+def test_every_role_is_known_to_the_transition_table(role):
+    from app.services.state_machine import TRANSITION_ROLES
+
+    assert any(role in roles for roles in TRANSITION_ROLES.values())
 
 
 async def test_admin_can_change_roles_and_deactivate_users_with_guards(client, admin_h):

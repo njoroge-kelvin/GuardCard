@@ -10,6 +10,7 @@ from tests.conftest import (
     dispute_body,
     open_dispute,
     tokenize,
+    upload,
 )
 
 
@@ -58,6 +59,52 @@ async def test_create_classifies_and_maps_reason_code_by_network(client, merchan
     assert [(h["from_state"], h["to_state"]) for h in v["state_history"]] == [(None, "open")]
 
 
+async def test_unclassifiable_claim_is_flagged_for_manual_review_and_cannot_be_submitted(
+    client, merchant_h, admin_h
+):
+    d = await open_dispute(
+        client, merchant_h, claim={"cardholder_reason": "other", "notes": "weird"}
+    )
+    assert d["category"] is None and d["reason_code"] is None and d["needs_manual_review"] is True
+    await upload(client, merchant_h, d["id"])
+    r = await client.patch(
+        f"/disputes/{d['id']}/state", json={"state": "under_review"}, headers=merchant_h
+    )
+    assert r.status_code == 409 and "manual classification" in r.json()["detail"]
+
+    assert (
+        await client.post(
+            f"/disputes/{d['id']}/classify",
+            json={"category": "product_not_received"},
+            headers=merchant_h,
+        )
+    ).status_code == 403
+    r = await client.post(
+        f"/disputes/{d['id']}/classify",
+        json={"category": "product_not_received"},
+        headers=admin_h,
+    )
+    assert (
+        r.status_code == 200
+        and r.json()["reason_code"] == "13.1"
+        and r.json()["needs_manual_review"] is False
+    )
+    assert (
+        await client.patch(
+            f"/disputes/{d['id']}/state",
+            json={"state": "under_review"},
+            headers=merchant_h,
+        )
+    ).status_code == 200
+    assert (
+        await client.post(
+            f"/disputes/{d['id']}/classify",
+            json={"category": "late_presentment"},
+            headers=admin_h,
+        )
+    ).status_code == 409
+
+
 async def test_duplicate_dispute_for_transaction_conflicts(client, merchant_h):
     token = await tokenize(client, merchant_h)
     assert (
@@ -96,6 +143,27 @@ async def test_unknown_or_foreign_card_token_is_404(client, merchant_h, other_h)
     assert (
         await client.post("/disputes", json=dispute_body("tok_nope"), headers=merchant_h)
     ).status_code == 404
+
+
+# --- read / list ----------------------------------------------------------------------------------------
+async def test_get_returns_history_and_is_tenant_isolated(client, merchant_h, other_h, admin_h):
+    d = await open_dispute(client, merchant_h)
+    for call in (
+        client.get(f"/disputes/{d['id']}", headers=other_h),
+        client.get(f"/disputes/{d['id']}/evidence/validate", headers=other_h),
+        client.patch(
+            f"/disputes/{d['id']}/state",
+            json={"state": "under_review"},
+            headers=other_h,
+        ),
+        upload(client, other_h, d["id"]),
+    ):
+        assert (await call).status_code == 404
+    assert (await client.get(f"/disputes/{d['id']}", headers=merchant_h)).json()["state_history"][
+        0
+    ]["to_state"] == "open"
+    assert (await client.get(f"/disputes/{d['id']}", headers=admin_h)).status_code == 200
+    assert (await client.get("/disputes/not-a-uuid", headers=merchant_h)).status_code == 422
 
 
 async def test_list_filters_and_paginates(client, merchant_h, other_h, admin_h):
@@ -148,6 +216,145 @@ async def test_list_filters_and_paginates(client, merchant_h, other_h, admin_h):
     ] == 3
 
 
+# --- state transitions via PATCH ---------------------------------------------------------------------------
+async def test_full_lifecycle_open_review_won(client, merchant_h, admin_h):
+    d = await open_dispute(client, merchant_h)
+    did = d["id"]
+    r = await client.patch(
+        f"/disputes/{did}/state", json={"state": "under_review"}, headers=merchant_h
+    )
+    assert r.status_code == 422  # hard block: nothing validated, nothing submitted
+    detail = r.json()["detail"]
+    assert (
+        detail["validation"]["passed"] is False
+        and detail["validation"]["missing"]
+        and "No evidence" in detail["validation"]["summary"]
+    )
+
+    assert (
+        await upload(client, merchant_h, did, "shipping_proof", "tracking.pdf")
+    ).status_code == 201
+    v = (await client.get(f"/disputes/{did}/evidence/validate", headers=merchant_h)).json()
+    assert v["passed"] is True and v["satisfied"] and v["score"] >= 1
+
+    r = await client.patch(
+        f"/disputes/{did}/state",
+        json={"state": "under_review", "reason": "see tracking"},
+        headers=merchant_h,
+    )
+    assert r.status_code == 200 and r.json()["state"] == "under_review"
+    assert (
+        await client.patch(f"/disputes/{did}/state", json={"state": "won"}, headers=merchant_h)
+    ).status_code == 403
+    r = await client.patch(
+        f"/disputes/{did}/state",
+        json={"state": "won", "reason": "issuer accepted"},
+        headers=admin_h,
+    )
+    assert r.status_code == 200 and r.json()["state"] == "won" and r.json()["resolved_at"]
+    hist = r.json()["state_history"]
+    assert [h["to_state"] for h in hist] == ["open", "under_review", "won"] and hist[2][
+        "reason"
+    ] == "issuer accepted"
+
+    for to in (
+        "lost",
+        "open",
+        "under_review",
+        "won",
+    ):  # terminal: nothing moves any more, for anyone
+        for h in (merchant_h, admin_h):
+            assert (
+                await client.patch(f"/disputes/{did}/state", json={"state": to}, headers=h)
+            ).status_code in (403, 409)
+    assert (
+        await client.patch(f"/disputes/{did}/state", json={"state": "lost"}, headers=admin_h)
+    ).status_code == 409
+
+
+async def test_invalid_transitions_and_bad_bodies(client, merchant_h, admin_h):
+    did = (await open_dispute(client, merchant_h))["id"]
+    assert (
+        await client.patch(f"/disputes/{did}/state", json={"state": "won"}, headers=admin_h)
+    ).status_code == 409  # open -> won
+    assert (
+        await client.patch(f"/disputes/{did}/state", json={"state": "open"}, headers=admin_h)
+    ).status_code == 409
+    assert (
+        await client.patch(f"/disputes/{did}/state", json={"state": "lost"}, headers=merchant_h)
+    ).status_code == 409  # no open -> lost
+    assert (
+        await client.patch(f"/disputes/{did}/state", json={"state": "nope"}, headers=admin_h)
+    ).status_code == 422
+    assert (
+        await client.patch(f"/disputes/{did}/state", json={}, headers=admin_h)
+    ).status_code == 422
+    assert (await client.get(f"/disputes/{did}", headers=admin_h)).json()["state"] == "open"
+
+
+async def test_expired_deadline_blocks_submission(client, merchant_h):
+    d = await open_dispute(client, merchant_h)
+    await upload(client, merchant_h, d["id"])
+    async with AsyncSessionLocal() as db:
+        await db.execute(text("update disputes set response_due_at = '2020-01-01 00:00:00'"))
+        await db.commit()
+    r = await client.patch(
+        f"/disputes/{d['id']}/state", json={"state": "under_review"}, headers=merchant_h
+    )
+    assert r.status_code == 409 and "deadline" in r.json()["detail"]
+
+
+async def test_visa_ce3_path_submits_without_documents(client, merchant_h):
+    d = await open_dispute(
+        client,
+        merchant_h,
+        claim={"cardholder_reason": "did_not_authorize"},
+        transaction_date="2026-06-01",
+        transaction_signals={"ip_address": "203.0.113.7", "device_id": "dev-1"},
+    )
+    did = d["id"]
+    assert d["reason_code"] == "10.4"
+    assert (
+        await client.patch(
+            f"/disputes/{did}/state", json={"state": "under_review"}, headers=merchant_h
+        )
+    ).status_code == 422
+    priors = [
+        {
+            "transaction_id": "old1",
+            "date": "2025-12-01",
+            "ip_address": "203.0.113.7",
+            "device_id": "dev-1",
+        },
+        {
+            "transaction_id": "old2",
+            "date": "2025-11-01",
+            "ip_address": "203.0.113.7",
+            "device_id": "dev-1",
+        },
+    ]
+    assert (
+        await client.put(
+            f"/disputes/{did}/prior-transactions",
+            json={"prior_transactions": priors},
+            headers=merchant_h,
+        )
+    ).status_code == 200
+    v = (await client.get(f"/disputes/{did}/evidence/validate", headers=merchant_h)).json()
+    assert v["passed"] and "VISA_CE3_PRIOR_TXN_MATCH" in [x["code"] for x in v["satisfied"]]
+    assert (
+        await client.patch(
+            f"/disputes/{did}/state", json={"state": "under_review"}, headers=merchant_h
+        )
+    ).json()["state"] == "under_review"
+    r = await client.put(
+        f"/disputes/{did}/prior-transactions",
+        json={"prior_transactions": []},
+        headers=merchant_h,
+    )
+    assert r.status_code == 409  # locked after submission
+
+
 async def test_mastercard_gets_no_ce3(client, merchant_h):
     d = await open_dispute(
         client, merchant_h, MC_PAN, claim={"cardholder_reason": "did_not_authorize"}
@@ -155,6 +362,31 @@ async def test_mastercard_gets_no_ce3(client, merchant_h):
     v = (await client.get(f"/disputes/{d['id']}/evidence/validate", headers=merchant_h)).json()
     assert d["reason_code"] == "4837" and not any(
         x["kind"] == "data_check" for x in v["satisfied"] + v["missing"]
+    )
+
+
+@pytest.mark.skipif(
+    __import__("app.core.config", fromlist=["settings"]).settings.DATABASE_URL.startswith("sqlite"),
+    reason="needs row-level locking (PostgreSQL)",
+)
+async def test_concurrent_conflicting_transitions_only_one_wins(client, merchant_h):
+    import asyncio
+
+    did = (await open_dispute(client, merchant_h))["id"]
+    await upload(client, merchant_h, did)
+    results = await asyncio.gather(
+        *[
+            client.patch(
+                f"/disputes/{did}/state",
+                json={"state": "under_review"},
+                headers=merchant_h,
+            )
+            for _ in range(5)
+        ]
+    )
+    assert sorted(r.status_code for r in results) == [200, 409, 409, 409, 409]
+    assert (
+        len((await client.get(f"/disputes/{did}", headers=merchant_h)).json()["state_history"]) == 2
     )
 
 

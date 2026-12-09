@@ -203,6 +203,13 @@ class DisputePage(BaseModel):
     offset: int
 
 
+class StateChange(_Strict):
+    state: DisputeState = Field(
+        description="Target state. Allowed: under_review (submit), won / lost (admin)."
+    )
+    reason: str | None = Field(default=None, max_length=1000)
+
+
 class ClassifyIn(_Strict):
     category: DisputeCategory
     note: str | None = Field(default=None, max_length=1000)
