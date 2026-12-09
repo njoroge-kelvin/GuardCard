@@ -18,6 +18,7 @@ os.environ.update(
     EVIDENCE_LOCAL_DIR=f"{_tmp}/evidence",
     EVIDENCE_MAX_FILE_BYTES="100000",
     BACKEND_CORS_ORIGINS="http://localhost",
+    RATE_LIMIT_ENABLED="false",  # the rate-limit tests switch it on explicitly
 )
 
 import httpx

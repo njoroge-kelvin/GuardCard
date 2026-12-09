@@ -13,6 +13,7 @@ dependencies = [
     "asyncpg",
     "bcrypt>=4.1",
     "passlib[bcrypt]",
+    "slowapi",
     "python-jose[cryptography]",
     "cryptography",
     "boto3",

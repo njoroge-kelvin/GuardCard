@@ -10,6 +10,7 @@ from sqlalchemy.exc import IntegrityError
 
 from app.api.deps import DB, CurrentUser
 from app.core.config import settings
+from app.core.rate_limit import limiter, login_limit
 from app.core.security import (
     create_access_token,
     create_refresh_token,
@@ -68,6 +69,7 @@ async def register(body: RegisterRequest, db: DB) -> User:
     response_model=TokenPair,
     summary="Exchange credentials for an access + refresh token",
 )
+@limiter.limit(login_limit)
 async def login(
     request: Request,
     response: Response,
@@ -104,6 +106,7 @@ async def login(
     response_model=TokenPair,
     summary="Exchange a refresh token for a new token pair",
 )
+@limiter.limit(login_limit)
 async def refresh(request: Request, response: Response, body: RefreshRequest, db: DB) -> TokenPair:
     """Refresh tokens are stateless JWTs (no server-side revocation list): deactivating the user or
     rotating the JWT signing key invalidates them."""

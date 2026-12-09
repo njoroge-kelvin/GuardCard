@@ -42,6 +42,14 @@ class Settings(BaseSettings):
     # Days a merchant has to respond after a dispute is opened (network deadlines vary).
     DISPUTE_RESPONSE_DAYS: int = 30
 
+    # --- Rate limiting (slowapi). Format: "<count>/<second|minute|hour|day>" -------------
+    RATE_LIMIT_ENABLED: bool = True
+    RATE_LIMIT_LOGIN: str = "5/minute"
+    RATE_LIMIT_TOKENIZE: str = "30/minute"
+    RATE_LIMIT_DEFAULT: str = "120/minute"
+    # "memory://" is per-process; use e.g. "redis://host:6379" when running more than one worker/instance.
+    RATE_LIMIT_STORAGE_URI: str = "memory://"
+
     # --- Logging / headers -----------------------------------------------------------
     LOG_LEVEL: str = "INFO"
 

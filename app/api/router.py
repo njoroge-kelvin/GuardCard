@@ -1,10 +1,12 @@
 from typing import Any
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 
 from app.api.endpoints import admin, auth, disputes, reason_codes, tokens
+from app.core.rate_limit import default_rate_limit
 
 api_router = APIRouter()
+api_router.dependencies.append(Depends(default_rate_limit))  # applies to every route included below
 
 # Errors shared by (nearly) every authenticated endpoint, documented once in the OpenAPI schema.
 _COMMON: dict[int | str, dict[str, Any]] = {

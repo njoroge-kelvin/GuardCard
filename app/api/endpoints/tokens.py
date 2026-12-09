@@ -2,6 +2,7 @@ from fastapi import APIRouter, HTTPException, Query, Request, Response, status
 from sqlalchemy import select
 
 from app.api.deps import DB, CurrentUser, MerchantUser
+from app.core.rate_limit import limiter, tokenize_limit
 from app.models.enums import Role
 from app.models.models import CardToken
 from app.schemas.schemas import CardTokenOut, TokenizeRequest
@@ -22,6 +23,7 @@ router = APIRouter()
         }
     },
 )
+@limiter.limit(tokenize_limit)
 async def tokenize_card(
     request: Request,
     response: Response,

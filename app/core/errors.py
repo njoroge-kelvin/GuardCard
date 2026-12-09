@@ -5,10 +5,12 @@ import uuid
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from slowapi.errors import RateLimitExceeded
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from app.core.config import settings
 from app.core.logging import request_id_var
+from app.core.rate_limit import limiter, rate_limit_handler
 
 access_log = logging.getLogger("guardcard.access")
 error_log = logging.getLogger("guardcard.error")
@@ -72,7 +74,9 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
 
 
 def install(app: FastAPI) -> None:
+    app.state.limiter = limiter
     app.add_exception_handler(RequestValidationError, _validation_handler)  # type: ignore[arg-type]
+    app.add_exception_handler(RateLimitExceeded, rate_limit_handler)  # type: ignore[arg-type]
     app.add_exception_handler(Exception, _unhandled_handler)
     # add_middleware wraps: the last one added is outermost, so headers/request-id cover every response.
     app.add_middleware(BodySizeLimitMiddleware)
