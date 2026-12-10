@@ -27,6 +27,7 @@ test = [
     "httpx",
     "aiosqlite",
     "moto[s3]",
+    "hypothesis",
 ]
 
 [build-system]
