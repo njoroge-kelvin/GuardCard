@@ -1,0 +1,3617 @@
+From 175bce05334aa8ea1ac08ebbe0156160389af1ef Mon Sep 17 00:00:00 2001
+From: kimuhu <aueskinj@gmail.com>
+Date: Sat, 19 Dec 2026 11:29:27 +0300
+Subject: [PATCH] Implement GuardCard: tokenizer, reason-code engine, evidence
+ processor, dispute lifecycle
+
+Builds out everything the README describes on top of the existing FastAPI scaffold:
+
+- AES-256-GCM envelope encryption with versioned keys, rotation CLI and fail-fast config validation
+- Tokenizer (Luhn/brand/expiry, HMAC fingerprint, no PAN/CVV storage, PAN-safe errors)
+- Reason-code engine for Visa and Mastercard; Visa CE 3.0 and documentary evidence validation
+- Dispute state machine (open/under_review/won/lost) with row locking and event history
+- Encrypted evidence storage (local or S3), audit log, bcrypt auth with JWT, role checks
+- Initial Alembic migration, tests (SQLite + PostgreSQL), compose/Docker/.env updates, README
+
+---
+ .env.example                            |  31 ++
+ .gitignore                              |  10 +
+ Dockerfile                              |   8 +-
+ README.md                               |  80 +++--
+ alembic/README.md                       |  12 +-
+ alembic/versions/0001_initial_schema.py | 159 +++++++++
+ app/api/deps.py                         |  63 ++++
+ app/api/endpoints/__init__.py           |   0
+ app/api/endpoints/auth.py               |  53 +++
+ app/api/endpoints/cards.py              |  42 +++
+ app/api/endpoints/disputes.py           | 227 ++++++++++++
+ app/api/endpoints/reason_codes.py       |  19 +
+ app/api/router.py                       |  15 +-
+ app/cli.py                              |  88 +++++
+ app/core/config.py                      |  36 +-
+ app/core/crypto.py                      | 175 +++++++++
+ app/core/errors.py                      |  38 ++
+ app/core/security.py                    |  44 +++
+ app/db/base.py                          |   4 +-
+ app/main.py                             |  17 +-
+ app/models/__init__.py                  |   0
+ app/models/enums.py                     |  49 +++
+ app/models/models.py                    | 165 +++++++++
+ app/schemas/__init__.py                 |   0
+ app/schemas/schemas.py                  | 188 ++++++++++
+ app/services/__init__.py                |   0
+ app/services/audit.py                   |  26 ++
+ app/services/compelling_evidence.py     | 145 ++++++++
+ app/services/evidence.py                | 113 ++++++
+ app/services/reason_codes.py            | 128 +++++++
+ app/services/state_machine.py           |  52 +++
+ app/services/storage.py                 | 101 ++++++
+ app/services/tokenizer.py               | 140 ++++++++
+ docker-compose.yaml                     |  14 +-
+ pyproject.toml                          |  12 +-
+ tests/__init__.py                       |   0
+ tests/conftest.py                       | 113 ++++++
+ tests/test_api.py                       | 448 ++++++++++++++++++++++++
+ tests/test_crypto.py                    | 105 ++++++
+ tests/test_services.py                  | 212 +++++++++++
+ tests/test_storage.py                   |  45 +++
+ 41 files changed, 3129 insertions(+), 48 deletions(-)
+ create mode 100644 .gitignore
+ create mode 100644 alembic/versions/0001_initial_schema.py
+ create mode 100644 app/api/deps.py
+ create mode 100644 app/api/endpoints/__init__.py
+ create mode 100644 app/api/endpoints/auth.py
+ create mode 100644 app/api/endpoints/cards.py
+ create mode 100644 app/api/endpoints/disputes.py
+ create mode 100644 app/api/endpoints/reason_codes.py
+ create mode 100644 app/cli.py
+ create mode 100644 app/core/crypto.py
+ create mode 100644 app/core/errors.py
+ create mode 100644 app/core/security.py
+ create mode 100644 app/models/__init__.py
+ create mode 100644 app/models/enums.py
+ create mode 100644 app/models/models.py
+ create mode 100644 app/schemas/__init__.py
+ create mode 100644 app/schemas/schemas.py
+ create mode 100644 app/services/__init__.py
+ create mode 100644 app/services/audit.py
+ create mode 100644 app/services/compelling_evidence.py
+ create mode 100644 app/services/evidence.py
+ create mode 100644 app/services/reason_codes.py
+ create mode 100644 app/services/state_machine.py
+ create mode 100644 app/services/storage.py
+ create mode 100644 app/services/tokenizer.py
+ create mode 100644 tests/__init__.py
+ create mode 100644 tests/conftest.py
+ create mode 100644 tests/test_api.py
+ create mode 100644 tests/test_crypto.py
+ create mode 100644 tests/test_services.py
+ create mode 100644 tests/test_storage.py
+
+diff --git a/.env.example b/.env.example
+index e69de29..990ee70 100644
+--- a/.env.example
++++ b/.env.example
+@@ -0,0 +1,31 @@
++# Copy to .env and fill in. Generate every secret below with:  python -m app.cli generate-keys
++# NEVER commit the real .env, and in production load these from a secrets manager / KMS.
++
++ENVIRONMENT=development            # development | test | production (production enforces stricter checks)
++
++# Async driver required (asyncpg)
++DATABASE_URL=postgresql+asyncpg://postgres:postgres@localhost:5432/app
++BACKEND_CORS_ORIGINS=http://localhost:3000   # comma-separated; "*" is refused in production
++
++# --- Auth ---
++SECRET_KEY=                        # >= 32 chars; signs access tokens
++ACCESS_TOKEN_EXPIRE_MINUTES=30
++
++# --- Encryption at rest (AES-256-GCM envelope encryption) ---
++# Comma-separated key_id:base64(32 random bytes). Keep OLD keys listed until `rotate-keys` has re-wrapped everything.
++ENCRYPTION_KEYS=
++ENCRYPTION_ACTIVE_KEY_ID=v1        # key used for all new data
++FINGERPRINT_KEY=                   # base64(>=32 bytes), HMAC key for PAN duplicate detection; independent of the above
++
++# --- Disputes ---
++DISPUTE_RESPONSE_DAYS=30
++
++# --- Evidence storage ---
++EVIDENCE_STORAGE_BACKEND=local     # local | s3
++EVIDENCE_LOCAL_DIR=./data/evidence
++EVIDENCE_MAX_FILE_BYTES=4194304
++EVIDENCE_MAX_FILES_PER_DISPUTE=50
++# s3 backend (credentials come from the standard AWS chain: env vars, instance role, ...)
++EVIDENCE_S3_BUCKET=
++EVIDENCE_S3_PREFIX=evidence/
++# EVIDENCE_S3_ENDPOINT_URL=http://localhost:9000   # MinIO / localstack
+diff --git a/.gitignore b/.gitignore
+new file mode 100644
+index 0000000..a57a7df
+--- /dev/null
++++ b/.gitignore
+@@ -0,0 +1,10 @@
++__pycache__/
++*.py[cod]
++.venv/
++venv/
++.env
++.pytest_cache/
++.ruff_cache/
++*.db
++data/
++*.egg-info/
+diff --git a/Dockerfile b/Dockerfile
+index 716737a..fe024e8 100644
+--- a/Dockerfile
++++ b/Dockerfile
+@@ -19,6 +19,12 @@ RUN pip install --upgrade pip && pip install .
+ # Now copy the rest of the source
+ COPY . .
+ 
++# Run as an unprivileged user; /data/evidence is a volume mount point owned by that user.
++RUN useradd --system --uid 10001 --home-dir /code guardcard \
++    && mkdir -p /data/evidence \
++    && chown -R guardcard /data /code
++USER guardcard
++
+ EXPOSE 8000
+ 
+-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+\ No newline at end of file
++CMD ["sh", "-c", "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000"]
+diff --git a/README.md b/README.md
+index 1491334..af02f9f 100644
+--- a/README.md
++++ b/README.md
+@@ -1,38 +1,68 @@
+ # GuardCard
+ 
+-GuardCard is a compliance-first RESTful API service designed to act as a core dispute management system for modern merchants and payment gateways. It streamlines chargeback workflows while strictly adhering to card network rules and data security standards.
++GuardCard is a compliance-first RESTful API service that acts as a core dispute (chargeback) management system for merchants and payment gateways. It streamlines chargeback workflows while adhering to card-network rules and data-security practices.
++
++Stack: **Python 3.11+ / FastAPI**, **PostgreSQL** (SQLAlchemy 2 async + Alembic), `cryptography` (AES-256-GCM), `bcrypt`.
+ 
+ ---
+ 
+-##  Core Features & Compliance Implementation
++## Quick start
+ 
+-### PCI DSS Tokenization & Storage
+-* **Zero Plaintext PANs:** The system strictly forbids storing raw Primary Account Numbers (PANs).
+-* **Isolated Tokenizer Engine:** A dedicated module ingests mock PANs and returns secure tokens.
+-* **Cryptographic Security:** Cards are secured using AES-256 encryption alongside strict Key Management practices.
++```bash
++cp .env.example .env
++python -m app.cli generate-keys >> .env     # SECRET_KEY, ENCRYPTION_KEYS, FINGERPRINT_KEY (edit .env afterwards to tidy)
++docker compose up --build                    # runs migrations, then the API on :8000
++docker compose exec app python -m app.cli create-admin you@example.com
++```
+ 
+-### Reason Code Rules Engine
+-* **Automated Mapping:** Maps incoming dispute claims to official card network regulatory codes.
+-* **Visa Support:** Identifies and assigns codes like **Visa 10.4 (Other Fraud)**.
+-* **Mastercard Support:** Identifies and assigns codes like **Mastercard 4837 (No Cardholder Authorization)**.
++Interactive docs: <http://localhost:8000/docs>. Without Docker: `pip install -e ".[test]"`, point `DATABASE_URL` at Postgres, `alembic upgrade head`, `uvicorn app.main:app`.
+ 
+-### Compelling Evidence Processor
+-* **Merchant Defense Workflows:** Allows users to upload critical evidence files (e.g., receipts, digital tracking logs).
+-* **Pre-Submission Validation:** Evaluates uploads against Mastercard and Visa **"Compelling Evidence 3.0"** requirements before submitting to the network.
++Tests: `pytest` (SQLite, fast) or `TEST_DATABASE_URL=postgresql+asyncpg://... pytest` (also runs the row-locking concurrency test). The suite covers crypto, tokenizer, rules engine, state machine, CE 3.0, storage (local + S3 via moto) and every API flow.
+ 
+----
++## Workflow
++
++```
++POST /auth/register, /auth/login            merchant accounts (admins are created via the CLI only)
++POST /cards/tokenize                        mock PAN -> token (PAN is encrypted, never returned)
++POST /disputes                              open a dispute; network + reason code assigned automatically
++PUT  /disputes/{id}/prior-transactions      history for Visa Compelling Evidence 3.0
++POST /disputes/{id}/evidence                upload a file (multipart: category + file)
++GET  /disputes/{id}/validation              dry-run pre-submission checks
++POST /disputes/{id}/submit                  Open -> Under Review (validated first; 422 explains what is missing)
++POST /disputes/{id}/accept                  merchant concedes: Open -> Lost
++POST /disputes/{id}/resolve                 admin records the network decision: Under Review -> Won | Lost
++GET  /reason-codes[?network=] , /reason-codes/resolve
++```
++
++Statuses are `open`, `under_review`, `won`, `lost`. `won`/`lost` are terminal; every transition is stored in an append-only event history and runs under a row lock, so concurrent conflicting requests cannot both succeed.
++
++## Compliance implementation
++
++### PCI DSS tokenization & storage
++* **No plaintext PANs, anywhere.** `app/services/tokenizer.py` is the only module that touches a raw PAN. It validates (ASCII digits, Luhn, Visa/Mastercard brand, expiry), encrypts PAN + expiry, and returns a `tok_...` token. Stored in the clear: last 4 digits and brand only.
++* **CVV/CVC is refused** (unknown fields are rejected), since sensitive authentication data must not be stored after authorisation.
++* **Detokenization is not exposed over HTTP.** `tokenizer.detokenize()` exists for in-process use only.
++* **PAN-safe errors/logs.** The 422 handler strips echoed input, `CardData.__repr__` hides the PAN, audit rows never carry card data.
++* **Duplicate detection** via a keyed HMAC-SHA256 fingerprint (a bare hash of a PAN is brute-forceable). Re-submitting the same PAN returns the same token and refreshes its expiry.
++
++### Cryptography & key management (`app/core/crypto.py`)
++* **AES-256-GCM envelope encryption.** Each card and each evidence file gets its own random data key; the data key is wrapped by a versioned master key. Ciphertext is bound (AAD) to its record, so swapping ciphertext between rows fails to decrypt.
++* **Rotation:** add a new key to `ENCRYPTION_KEYS`, set `ENCRYPTION_ACTIVE_KEY_ID`, restart instances, run `python -m app.cli rotate-keys` (re-wraps only the small data keys). Remove the old key only after restarting all instances and a re-run reports 0.
++* **Fail-fast startup:** the app refuses to boot with missing/short keys, and in `production` also with wildcard CORS.
++* Keys are loaded from the environment through a `KeyProvider` interface. **For production, implement that interface against a KMS/HSM** (AWS KMS, GCP KMS, Vault) so master keys never sit in process environment.
++* Passwords: **bcrypt** (cost 12, SHA-256 pre-hash so long passphrases aren't truncated), constant-time-ish login that doesn't reveal which emails exist. Failed logins are audit-logged.
+ 
+-### Technical Architecture
++### Reason code rules engine (`app/services/reason_codes.py`)
++Maps a network-agnostic `claim_type` plus the card's network to the official code, e.g. unauthorized card-absent -> **Visa 10.4 (Other Fraud - Card-Absent Environment)** / **Mastercard 4837 (No Cardholder Authorization)**. Twelve claim types are covered on both networks. The tables are plain data.
+ 
+-### Backend Stack Options
+-* **Node.js** (TypeScript)
+-* **Python** (FastAPI)
+-* **Java** (Spring Boot)
++### Compelling evidence processor (`app/services/compelling_evidence.py`, `app/services/evidence.py`)
++* Uploads are sniffed by magic bytes (PDF/PNG/JPEG/TIFF, plus TXT/CSV), size- and count-limited, de-duplicated by SHA-256, **encrypted before they reach storage** (local disk or S3), and stored under opaque keys.
++* Before `submit`, a dispute needs either (a) a file in a category that supports its claim type, or (b) for **Visa 10.4**, satisfied **Compelling Evidence 3.0**: >= 2 prior undisputed transactions 120-365 days earlier, each matching the disputed one on >= 2 of IP / device ID / account ID / shipping address (one of them IP or device; shipping address too for physical goods).
+ 
+-### Security & Cryptography
+-* **Data at Rest:** Native crypto libraries for robust AES-256 encryption.
+-* **Authentication:** Bcrypt for secure user password and credential hashing.
++## Things to verify before production use
+ 
+-### Database Engine
+-* **Supported Systems:** PostgreSQL or MongoDB.
+-* **State Machine:** Tracks complete dispute life cycles across key states: `Open`, `Under Review`, `Won`, and `Lost`.
++* **Network rules are encoded from public documentation as best known, not from the licensed rulebooks.** Check the reason-code tables and the CE 3.0 thresholds (constants at the top of `compelling_evidence.py`) against the current Visa and Mastercard documentation. Mastercard has no formally named "CE 3.0", so Mastercard disputes get the documentary check only.
++* **Evidence categories are merchant-declared.** The system verifies file type/size/integrity, not that a file proves what its category claims; a human reviewer decides that at "Under Review".
++* **Network submission is not implemented.** `Under Review` is a local state, and the outcome is recorded by an admin through `/resolve`. Integrating with an acquirer/processor API is the natural next step.
++* Add rate limiting (login, tokenize) and an upload size cap at your reverse proxy; chunked uploads without `Content-Length` are only capped there.
++* This service handles cardholder data, so a real deployment also needs the surrounding PCI DSS controls (network segmentation, TLS termination, log retention, access reviews, and so on) that code alone can't provide.
+diff --git a/alembic/README.md b/alembic/README.md
+index 5153ab4..c907b81 100644
+--- a/alembic/README.md
++++ b/alembic/README.md
+@@ -1,6 +1,10 @@
+-See below how to setup alembic
++Migrations use `DATABASE_URL` from the app settings / environment (async `postgresql+asyncpg://` URL).
++
+ ```
+ export DATABASE_URL="postgresql+asyncpg://user:pass@localhost:5432/dbname"
+-alembic revision --autogenerate -m "init"
+-alembic upgrade head
+-```
+\ No newline at end of file
++alembic upgrade head                                # apply
++alembic revision --autogenerate -m "describe change"   # after changing models (review the output!)
++alembic check                                       # fails if models and migrations have drifted
++```
++
++`0001_initial_schema` creates users, cards, disputes, dispute_events, evidence and audit_logs.
+diff --git a/alembic/versions/0001_initial_schema.py b/alembic/versions/0001_initial_schema.py
+new file mode 100644
+index 0000000..622c91c
+--- /dev/null
++++ b/alembic/versions/0001_initial_schema.py
+@@ -0,0 +1,159 @@
++"""initial schema
++
++Revision ID: 0001
++Revises: 
++Create Date: 2026-12-19 06:01:33.992126
++
++"""
++from typing import Sequence, Union
++
++from alembic import op
++import sqlalchemy as sa
++
++
++# revision identifiers, used by Alembic.
++revision: str = '0001'
++down_revision: Union[str, Sequence[str], None] = None
++branch_labels: Union[str, Sequence[str], None] = None
++depends_on: Union[str, Sequence[str], None] = None
++
++
++def upgrade() -> None:
++    """Upgrade schema."""
++    # ### commands auto generated by Alembic - please adjust! ###
++    op.create_table('users',
++    sa.Column('id', sa.Uuid(), nullable=False),
++    sa.Column('email', sa.String(length=320), nullable=False),
++    sa.Column('hashed_password', sa.String(length=128), nullable=False),
++    sa.Column('role', sa.Enum('merchant', 'admin', name='role', native_enum=False, length=40), nullable=False),
++    sa.Column('is_active', sa.Boolean(), nullable=False),
++    sa.Column('created_at', sa.DateTime(timezone=True), nullable=False),
++    sa.Column('updated_at', sa.DateTime(timezone=True), nullable=False),
++    sa.PrimaryKeyConstraint('id', name=op.f('pk_users'))
++    )
++    op.create_index(op.f('ix_users_email'), 'users', ['email'], unique=True)
++    op.create_table('audit_logs',
++    sa.Column('id', sa.Uuid(), nullable=False),
++    sa.Column('actor_id', sa.Uuid(), nullable=True),
++    sa.Column('action', sa.String(length=64), nullable=False),
++    sa.Column('resource_type', sa.String(length=32), nullable=False),
++    sa.Column('resource_id', sa.String(length=64), nullable=True),
++    sa.Column('detail', sa.JSON(), nullable=False),
++    sa.Column('created_at', sa.DateTime(timezone=True), nullable=False),
++    sa.ForeignKeyConstraint(['actor_id'], ['users.id'], name=op.f('fk_audit_logs_actor_id_users')),
++    sa.PrimaryKeyConstraint('id', name=op.f('pk_audit_logs'))
++    )
++    op.create_index(op.f('ix_audit_logs_action'), 'audit_logs', ['action'], unique=False)
++    op.create_index(op.f('ix_audit_logs_actor_id'), 'audit_logs', ['actor_id'], unique=False)
++    op.create_index(op.f('ix_audit_logs_created_at'), 'audit_logs', ['created_at'], unique=False)
++    op.create_table('cards',
++    sa.Column('id', sa.Uuid(), nullable=False),
++    sa.Column('token', sa.String(length=64), nullable=False),
++    sa.Column('owner_id', sa.Uuid(), nullable=False),
++    sa.Column('fingerprint', sa.String(length=64), nullable=False),
++    sa.Column('brand', sa.String(length=20), nullable=False),
++    sa.Column('last4', sa.String(length=4), nullable=False),
++    sa.Column('enc_key_id', sa.String(length=64), nullable=False),
++    sa.Column('enc_wrapped_dek', sa.LargeBinary(), nullable=False),
++    sa.Column('enc_nonce', sa.LargeBinary(), nullable=False),
++    sa.Column('enc_ciphertext', sa.LargeBinary(), nullable=False),
++    sa.Column('created_at', sa.DateTime(timezone=True), nullable=False),
++    sa.Column('updated_at', sa.DateTime(timezone=True), nullable=False),
++    sa.ForeignKeyConstraint(['owner_id'], ['users.id'], name=op.f('fk_cards_owner_id_users')),
++    sa.PrimaryKeyConstraint('id', name=op.f('pk_cards')),
++    sa.UniqueConstraint('owner_id', 'fingerprint', name='uq_cards_owner_fingerprint')
++    )
++    op.create_index(op.f('ix_cards_enc_key_id'), 'cards', ['enc_key_id'], unique=False)
++    op.create_index(op.f('ix_cards_owner_id'), 'cards', ['owner_id'], unique=False)
++    op.create_index(op.f('ix_cards_token'), 'cards', ['token'], unique=True)
++    op.create_table('disputes',
++    sa.Column('id', sa.Uuid(), nullable=False),
++    sa.Column('owner_id', sa.Uuid(), nullable=False),
++    sa.Column('card_id', sa.Uuid(), nullable=False),
++    sa.Column('network', sa.Enum('visa', 'mastercard', name='network', native_enum=False, length=40), nullable=False),
++    sa.Column('claim_type', sa.Enum('unauthorized_card_absent', 'unauthorized_card_present', 'counterfeit_emv_liability_shift', 'cardholder_not_recognized', 'goods_not_received', 'not_as_described_or_defective', 'cancelled_recurring', 'credit_not_processed', 'duplicate_processing', 'incorrect_amount', 'late_presentment', 'no_authorization', name='claimtype', native_enum=False, length=40), nullable=False),
++    sa.Column('reason_code', sa.String(length=10), nullable=False),
++    sa.Column('reason_title', sa.String(length=120), nullable=False),
++    sa.Column('transaction_id', sa.String(length=64), nullable=False),
++    sa.Column('transaction_date', sa.Date(), nullable=False),
++    sa.Column('amount_minor', sa.BigInteger(), nullable=False),
++    sa.Column('currency', sa.String(length=3), nullable=False),
++    sa.Column('description', sa.Text(), nullable=True),
++    sa.Column('transaction_signals', sa.JSON(), nullable=False),
++    sa.Column('prior_transactions', sa.JSON(), nullable=False),
++    sa.Column('status', sa.Enum('open', 'under_review', 'won', 'lost', name='disputestatus', native_enum=False, length=40), nullable=False),
++    sa.Column('response_due_at', sa.DateTime(timezone=True), nullable=False),
++    sa.Column('resolved_at', sa.DateTime(timezone=True), nullable=True),
++    sa.Column('created_at', sa.DateTime(timezone=True), nullable=False),
++    sa.Column('updated_at', sa.DateTime(timezone=True), nullable=False),
++    sa.ForeignKeyConstraint(['card_id'], ['cards.id'], name=op.f('fk_disputes_card_id_cards')),
++    sa.ForeignKeyConstraint(['owner_id'], ['users.id'], name=op.f('fk_disputes_owner_id_users')),
++    sa.PrimaryKeyConstraint('id', name=op.f('pk_disputes')),
++    sa.UniqueConstraint('owner_id', 'transaction_id', name='uq_disputes_owner_transaction')
++    )
++    op.create_index(op.f('ix_disputes_card_id'), 'disputes', ['card_id'], unique=False)
++    op.create_index(op.f('ix_disputes_owner_id'), 'disputes', ['owner_id'], unique=False)
++    op.create_index('ix_disputes_owner_id_status', 'disputes', ['owner_id', 'status'], unique=False)
++    op.create_index(op.f('ix_disputes_status'), 'disputes', ['status'], unique=False)
++    op.create_table('dispute_events',
++    sa.Column('id', sa.Uuid(), nullable=False),
++    sa.Column('dispute_id', sa.Uuid(), nullable=False),
++    sa.Column('from_status', sa.Enum('open', 'under_review', 'won', 'lost', name='disputestatus', native_enum=False, length=40), nullable=True),
++    sa.Column('to_status', sa.Enum('open', 'under_review', 'won', 'lost', name='disputestatus', native_enum=False, length=40), nullable=False),
++    sa.Column('actor_id', sa.Uuid(), nullable=False),
++    sa.Column('note', sa.Text(), nullable=True),
++    sa.Column('created_at', sa.DateTime(timezone=True), nullable=False),
++    sa.ForeignKeyConstraint(['actor_id'], ['users.id'], name=op.f('fk_dispute_events_actor_id_users')),
++    sa.ForeignKeyConstraint(['dispute_id'], ['disputes.id'], name=op.f('fk_dispute_events_dispute_id_disputes')),
++    sa.PrimaryKeyConstraint('id', name=op.f('pk_dispute_events'))
++    )
++    op.create_index(op.f('ix_dispute_events_dispute_id'), 'dispute_events', ['dispute_id'], unique=False)
++    op.create_table('evidence',
++    sa.Column('id', sa.Uuid(), nullable=False),
++    sa.Column('dispute_id', sa.Uuid(), nullable=False),
++    sa.Column('uploaded_by', sa.Uuid(), nullable=False),
++    sa.Column('category', sa.Enum('receipt', 'invoice', 'shipping_proof', 'delivery_signature', 'digital_access_log', 'customer_communication', 'authorization_record', 'terms_and_policies', 'prior_transaction_history', 'refund_record', 'other', name='evidencecategory', native_enum=False, length=40), nullable=False),
++    sa.Column('original_filename', sa.String(length=255), nullable=False),
++    sa.Column('content_type', sa.String(length=100), nullable=False),
++    sa.Column('size_bytes', sa.Integer(), nullable=False),
++    sa.Column('sha256', sa.String(length=64), nullable=False),
++    sa.Column('storage_key', sa.String(length=128), nullable=False),
++    sa.Column('enc_key_id', sa.String(length=64), nullable=False),
++    sa.Column('enc_wrapped_dek', sa.LargeBinary(), nullable=False),
++    sa.Column('enc_nonce', sa.LargeBinary(), nullable=False),
++    sa.Column('created_at', sa.DateTime(timezone=True), nullable=False),
++    sa.ForeignKeyConstraint(['dispute_id'], ['disputes.id'], name=op.f('fk_evidence_dispute_id_disputes')),
++    sa.ForeignKeyConstraint(['uploaded_by'], ['users.id'], name=op.f('fk_evidence_uploaded_by_users')),
++    sa.PrimaryKeyConstraint('id', name=op.f('pk_evidence')),
++    sa.UniqueConstraint('dispute_id', 'sha256', name='uq_evidence_dispute_sha256'),
++    sa.UniqueConstraint('storage_key', name=op.f('uq_evidence_storage_key'))
++    )
++    op.create_index(op.f('ix_evidence_dispute_id'), 'evidence', ['dispute_id'], unique=False)
++    op.create_index(op.f('ix_evidence_enc_key_id'), 'evidence', ['enc_key_id'], unique=False)
++    # ### end Alembic commands ###
++
++
++def downgrade() -> None:
++    """Downgrade schema."""
++    # ### commands auto generated by Alembic - please adjust! ###
++    op.drop_index(op.f('ix_evidence_enc_key_id'), table_name='evidence')
++    op.drop_index(op.f('ix_evidence_dispute_id'), table_name='evidence')
++    op.drop_table('evidence')
++    op.drop_index(op.f('ix_dispute_events_dispute_id'), table_name='dispute_events')
++    op.drop_table('dispute_events')
++    op.drop_index(op.f('ix_disputes_status'), table_name='disputes')
++    op.drop_index('ix_disputes_owner_id_status', table_name='disputes')
++    op.drop_index(op.f('ix_disputes_owner_id'), table_name='disputes')
++    op.drop_index(op.f('ix_disputes_card_id'), table_name='disputes')
++    op.drop_table('disputes')
++    op.drop_index(op.f('ix_cards_token'), table_name='cards')
++    op.drop_index(op.f('ix_cards_owner_id'), table_name='cards')
++    op.drop_index(op.f('ix_cards_enc_key_id'), table_name='cards')
++    op.drop_table('cards')
++    op.drop_index(op.f('ix_audit_logs_created_at'), table_name='audit_logs')
++    op.drop_index(op.f('ix_audit_logs_actor_id'), table_name='audit_logs')
++    op.drop_index(op.f('ix_audit_logs_action'), table_name='audit_logs')
++    op.drop_table('audit_logs')
++    op.drop_index(op.f('ix_users_email'), table_name='users')
++    op.drop_table('users')
++    # ### end Alembic commands ###
+diff --git a/app/api/deps.py b/app/api/deps.py
+new file mode 100644
+index 0000000..94380d9
+--- /dev/null
++++ b/app/api/deps.py
+@@ -0,0 +1,63 @@
++import uuid
++from typing import Annotated
++
++from fastapi import Depends, HTTPException, status
++from fastapi.security import OAuth2PasswordBearer
++from sqlalchemy import select
++from sqlalchemy.ext.asyncio import AsyncSession
++
++from app.core.config import settings
++from app.core.security import decode_access_token
++from app.db.session import get_db
++from app.models.enums import Role
++from app.models.models import Dispute, User
++
++oauth2_scheme = OAuth2PasswordBearer(tokenUrl=f"{settings.API_V1_PREFIX}/auth/login")
++
++# scope="function": the session is committed/rolled back when the endpoint returns but BEFORE the
++# response is sent. With the default ("request") scope the commit runs after the client already
++# has its 2xx, so a failed commit would be reported as success.
++DB = Annotated[AsyncSession, Depends(get_db, scope="function")]
++
++
++async def get_current_user(token: Annotated[str, Depends(oauth2_scheme)], db: DB) -> User:
++    unauthorized = HTTPException(
++        status.HTTP_401_UNAUTHORIZED, "Invalid or expired credentials", headers={"WWW-Authenticate": "Bearer"}
++    )
++    payload = decode_access_token(token)
++    if not payload or "sub" not in payload:
++        raise unauthorized
++    try:
++        user_id = uuid.UUID(payload["sub"])
++    except ValueError:
++        raise unauthorized from None
++    user = (await db.execute(select(User).where(User.id == user_id))).scalar_one_or_none()
++    if user is None or not user.is_active:
++        raise unauthorized
++    return user
++
++
++CurrentUser = Annotated[User, Depends(get_current_user)]
++
++
++async def require_admin(user: CurrentUser) -> User:
++    if user.role != Role.ADMIN:
++        raise HTTPException(status.HTTP_403_FORBIDDEN, "Administrator access required")
++    return user
++
++
++AdminUser = Annotated[User, Depends(require_admin)]
++
++
++async def load_dispute(db: AsyncSession, user: User, dispute_id: uuid.UUID, *, lock: bool = False) -> Dispute:
++    """Fetch a dispute the user may access. Other merchants' disputes look like 404s (no existence leak)."""
++    q = select(Dispute).where(Dispute.id == dispute_id).execution_options(populate_existing=True)
++    if user.role != Role.ADMIN:
++        q = q.where(Dispute.owner_id == user.id)
++    if lock:
++        # `of=` is required: the joined card eager-load is an outer join, and Postgres cannot lock its nullable side.
++        q = q.with_for_update(of=Dispute)
++    dispute = (await db.execute(q)).scalar_one_or_none()
++    if dispute is None:
++        raise HTTPException(status.HTTP_404_NOT_FOUND, "Dispute not found")
++    return dispute
+diff --git a/app/api/endpoints/__init__.py b/app/api/endpoints/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/app/api/endpoints/auth.py b/app/api/endpoints/auth.py
+new file mode 100644
+index 0000000..743b51a
+--- /dev/null
++++ b/app/api/endpoints/auth.py
+@@ -0,0 +1,53 @@
++import asyncio
++import logging
++from typing import Annotated
++
++from fastapi import APIRouter, Depends, HTTPException, status
++from fastapi.security import OAuth2PasswordRequestForm
++from sqlalchemy import select
++from sqlalchemy.exc import IntegrityError
++
++from app.api.deps import DB, CurrentUser
++from app.core.security import DUMMY_HASH, create_access_token, hash_password, verify_password
++from app.models.enums import Role
++from app.models.models import User
++from app.schemas.schemas import RegisterRequest, TokenOut, UserOut
++from app.services.audit import audit
++
++router = APIRouter()
++log = logging.getLogger("guardcard.auth")
++
++
++@router.post("/register", response_model=UserOut, status_code=status.HTTP_201_CREATED)
++async def register(body: RegisterRequest, db: DB) -> User:
++    """Self-service merchant registration. Admin accounts are created via the CLI only."""
++    user = User(email=body.email.lower(), hashed_password=await asyncio.to_thread(hash_password, body.password), role=Role.MERCHANT)
++    try:
++        async with db.begin_nested():
++            db.add(user)
++    except IntegrityError:
++        raise HTTPException(status.HTTP_409_CONFLICT, "Email already registered") from None
++    audit(db, user, "user.register", "user", user.id)
++    return user
++
++
++@router.post("/login", response_model=TokenOut)
++async def login(form: Annotated[OAuth2PasswordRequestForm, Depends()], db: DB) -> TokenOut:
++    user = (await db.execute(select(User).where(User.email == form.username.lower()))).scalar_one_or_none()
++    # Always run one bcrypt verification so response time doesn't reveal whether the account exists.
++    ok = await asyncio.to_thread(verify_password, form.password, user.hashed_password if user else DUMMY_HASH)
++    if not (user and ok and user.is_active):
++        # PCI DSS 10.2: failed logins must be logged. Commit before raising (get_db rolls back on errors).
++        audit(db, user, "auth.login_failed", "user", user.id if user else None)
++        await db.commit()
++        log.warning("failed login attempt")
++        raise HTTPException(
++            status.HTTP_401_UNAUTHORIZED, "Incorrect email or password", headers={"WWW-Authenticate": "Bearer"}
++        )
++    audit(db, user, "auth.login", "user", user.id)
++    return TokenOut(access_token=create_access_token(str(user.id), user.role.value))
++
++
++@router.get("/me", response_model=UserOut)
++async def me(user: CurrentUser) -> User:
++    return user
+diff --git a/app/api/endpoints/cards.py b/app/api/endpoints/cards.py
+new file mode 100644
+index 0000000..3f52e4e
+--- /dev/null
++++ b/app/api/endpoints/cards.py
+@@ -0,0 +1,42 @@
++from fastapi import APIRouter, HTTPException, Response, status
++from sqlalchemy import select
++
++from app.api.deps import DB, CurrentUser
++from app.models.enums import Role
++from app.models.models import Card
++from app.schemas.schemas import CardOut, TokenizeRequest
++from app.services import tokenizer
++from app.services.audit import audit
++
++router = APIRouter()
++
++
++@router.post("/tokenize", response_model=CardOut, status_code=status.HTTP_201_CREATED)
++async def tokenize_card(body: TokenizeRequest, response: Response, db: DB, user: CurrentUser) -> Card:
++    """Exchange a (mock) PAN for a token. The PAN is encrypted and never returned or logged.
++    Re-submitting the same PAN returns the existing token with 200."""
++    try:
++        card, created = await tokenizer.tokenize(db, user, body.pan, body.exp_month, body.exp_year)
++    except tokenizer.TokenizationError as e:
++        raise HTTPException(422, str(e)) from None
++    if created:
++        audit(db, user, "card.tokenize", "card", card.id, brand=card.brand, last4=card.last4)
++    else:
++        response.status_code = status.HTTP_200_OK
++    return card
++
++
++@router.get("", response_model=list[CardOut])
++async def list_cards(db: DB, user: CurrentUser, limit: int = 50, offset: int = 0) -> list[Card]:
++    q = select(Card).order_by(Card.created_at.desc()).limit(min(max(limit, 1), 100)).offset(max(offset, 0))
++    if user.role != Role.ADMIN:
++        q = q.where(Card.owner_id == user.id)
++    return list((await db.execute(q)).scalars())
++
++
++@router.get("/{token}", response_model=CardOut)
++async def get_card(token: str, db: DB, user: CurrentUser) -> Card:
++    card = await tokenizer.get_card_by_token(db, user, token)
++    if card is None:
++        raise HTTPException(status.HTTP_404_NOT_FOUND, "Card not found")
++    return card
+diff --git a/app/api/endpoints/disputes.py b/app/api/endpoints/disputes.py
+new file mode 100644
+index 0000000..b99f50d
+--- /dev/null
++++ b/app/api/endpoints/disputes.py
+@@ -0,0 +1,227 @@
++import uuid
++from datetime import UTC, datetime, timedelta
++from typing import Annotated
++from urllib.parse import quote
++
++from fastapi import APIRouter, File, Form, HTTPException, Query, Response, UploadFile, status
++from sqlalchemy import func, select
++from sqlalchemy.exc import IntegrityError
++
++from app.api.deps import DB, AdminUser, CurrentUser, load_dispute
++from app.core.config import settings
++from app.core.crypto import CryptoError
++from app.models.enums import DisputeStatus, EvidenceCategory, Network, Role
++from app.models.models import Dispute, DisputeEvent, Evidence, as_utc
++from app.schemas.schemas import (
++    DisputeCreate,
++    DisputeOut,
++    DisputePage,
++    DisputeSummary,
++    EvidenceOut,
++    NoteIn,
++    PriorTransactionsIn,
++    ResolveIn,
++    ValidationOut,
++)
++from app.services import evidence as evidence_service
++from app.services import tokenizer
++from app.services.audit import audit
++from app.services.compelling_evidence import ValidationReport, validate_defence
++from app.services.reason_codes import resolve_reason_code
++from app.services.state_machine import InvalidTransition, TransitionForbidden, apply_transition
++from app.services.storage import StorageError
++
++router = APIRouter()
++
++
++def _out(d: Dispute) -> DisputeOut:
++    return DisputeOut(
++        **{f: getattr(d, f) for f in DisputeOut.model_fields if f not in ("card_token", "card_last4")},
++        card_token=d.card.token,
++        card_last4=d.card.last4,
++    )
++
++
++def _report_out(r: ValidationReport) -> ValidationOut:
++    return ValidationOut(
++        ready=r.ready,
++        documentary=r.documentary.__dict__,
++        compelling_evidence_3_0={
++            "applicable": r.ce3_applicable,
++            "satisfied": r.ce3_satisfied,
++            "checks": [c.__dict__ for c in r.ce3_checks],
++        },
++    )
++
++
++def _transition(dispute: Dispute, to: DisputeStatus, user, note: str | None, db) -> None:
++    try:
++        event = apply_transition(dispute, to, user, note)
++    except InvalidTransition as e:
++        raise HTTPException(status.HTTP_409_CONFLICT, str(e)) from None
++    except TransitionForbidden as e:
++        raise HTTPException(status.HTTP_403_FORBIDDEN, str(e)) from None
++    db.add(event)
++
++
++@router.post("", response_model=DisputeOut, status_code=status.HTTP_201_CREATED)
++async def create_dispute(body: DisputeCreate, db: DB, user: CurrentUser) -> DisputeOut:
++    card = await tokenizer.get_card_by_token(db, user, body.card_token)
++    if card is None:
++        raise HTTPException(status.HTTP_404_NOT_FOUND, "Card token not found")
++    network = Network(card.brand)
++    reason = resolve_reason_code(network, body.claim_type)
++
++    dispute = Dispute(
++        id=uuid.uuid4(),
++        owner_id=card.owner_id,
++        card_id=card.id,
++        network=network,
++        claim_type=body.claim_type,
++        reason_code=reason.code,
++        reason_title=reason.title,
++        transaction_id=body.transaction_id,
++        transaction_date=body.transaction_date,
++        amount_minor=body.amount_minor,
++        currency=body.currency,
++        description=body.description,
++        transaction_signals=body.transaction_signals.model_dump(),
++        prior_transactions=[],
++        status=DisputeStatus.OPEN,
++        response_due_at=datetime.now(UTC) + timedelta(days=settings.DISPUTE_RESPONSE_DAYS),
++    )
++    dispute.card = card
++    try:
++        async with db.begin_nested():
++            db.add(dispute)
++            db.add(DisputeEvent(dispute_id=dispute.id, from_status=None, to_status=DisputeStatus.OPEN, actor_id=user.id))
++    except IntegrityError:
++        raise HTTPException(status.HTTP_409_CONFLICT, "A dispute already exists for this transaction") from None
++    audit(db, user, "dispute.create", "dispute", dispute.id, reason_code=reason.code, network=network.value)
++    await db.flush()
++    dispute = await load_dispute(db, user, dispute.id)
++    return _out(dispute)
++
++
++@router.get("", response_model=DisputePage)
++async def list_disputes(
++    db: DB,
++    user: CurrentUser,
++    status_filter: Annotated[DisputeStatus | None, Query(alias="status")] = None,
++    limit: Annotated[int, Query(ge=1, le=100)] = 25,
++    offset: Annotated[int, Query(ge=0)] = 0,
++) -> DisputePage:
++    where = []
++    if user.role != Role.ADMIN:
++        where.append(Dispute.owner_id == user.id)
++    if status_filter:
++        where.append(Dispute.status == status_filter)
++    total = (await db.execute(select(func.count()).select_from(Dispute).where(*where))).scalar_one()
++    rows = (
++        await db.execute(
++            select(Dispute).where(*where).order_by(Dispute.created_at.desc(), Dispute.id).limit(limit).offset(offset)
++        )
++    ).scalars().unique()
++    return DisputePage(items=[DisputeSummary.model_validate(r) for r in rows], total=total, limit=limit, offset=offset)
++
++
++@router.get("/{dispute_id}", response_model=DisputeOut)
++async def get_dispute(dispute_id: uuid.UUID, db: DB, user: CurrentUser) -> DisputeOut:
++    return _out(await load_dispute(db, user, dispute_id))
++
++
++@router.put("/{dispute_id}/prior-transactions", response_model=DisputeOut)
++async def set_prior_transactions(dispute_id: uuid.UUID, body: PriorTransactionsIn, db: DB, user: CurrentUser) -> DisputeOut:
++    """Supply historical transactions used for Visa Compelling Evidence 3.0 (replaces any previous list)."""
++    dispute = await load_dispute(db, user, dispute_id, lock=True)
++    if dispute.status != DisputeStatus.OPEN:
++        raise HTTPException(status.HTTP_409_CONFLICT, "Dispute is no longer open")
++    dispute.prior_transactions = body.model_dump(mode="json")["prior_transactions"]
++    audit(db, user, "dispute.prior_transactions", "dispute", dispute.id, count=len(dispute.prior_transactions))
++    return _out(dispute)
++
++
++@router.get("/{dispute_id}/validation", response_model=ValidationOut)
++async def validate(dispute_id: uuid.UUID, db: DB, user: CurrentUser) -> ValidationOut:
++    """Dry-run the pre-submission checks (documentary + Visa CE 3.0)."""
++    return _report_out(validate_defence(await load_dispute(db, user, dispute_id)))
++
++
++@router.post("/{dispute_id}/evidence", response_model=EvidenceOut, status_code=status.HTTP_201_CREATED)
++async def upload_evidence(
++    dispute_id: uuid.UUID,
++    db: DB,
++    user: CurrentUser,
++    category: Annotated[EvidenceCategory, Form()],
++    file: Annotated[UploadFile, File()],
++) -> Evidence:
++    dispute = await load_dispute(db, user, dispute_id, lock=True)
++    # Read one byte past the limit so oversized uploads are detected without buffering them whole.
++    data = await file.read(settings.EVIDENCE_MAX_FILE_BYTES + 1)
++    try:
++        evidence = await evidence_service.add_evidence(db, dispute, user, category, file.filename or "upload", data)
++    except evidence_service.EvidenceError as e:
++        raise HTTPException(e.status_code, str(e)) from None
++    audit(db, user, "evidence.upload", "evidence", evidence.id, dispute_id=dispute.id, category=category.value)
++    return evidence
++
++
++@router.get("/{dispute_id}/evidence/{evidence_id}/download")
++async def download_evidence(dispute_id: uuid.UUID, evidence_id: uuid.UUID, db: DB, user: CurrentUser) -> Response:
++    dispute = await load_dispute(db, user, dispute_id)
++    evidence = next((e for e in dispute.evidence if e.id == evidence_id), None)
++    if evidence is None:
++        raise HTTPException(status.HTTP_404_NOT_FOUND, "Evidence not found")
++    try:
++        data = await evidence_service.read_evidence(evidence)
++    except (StorageError, CryptoError):
++        raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, "Evidence could not be retrieved") from None
++    audit(db, user, "evidence.download", "evidence", evidence.id, dispute_id=dispute.id)
++    return Response(
++        content=data,
++        media_type=evidence.content_type,
++        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(evidence.original_filename)}"},
++    )
++
++
++@router.post("/{dispute_id}/submit", response_model=DisputeOut)
++async def submit_defence(dispute_id: uuid.UUID, body: NoteIn, db: DB, user: CurrentUser) -> DisputeOut:
++    """Open -> Under Review. Runs the pre-submission validation first and refuses if it fails."""
++    dispute = await load_dispute(db, user, dispute_id, lock=True)
++    if dispute.status != DisputeStatus.OPEN:
++        raise HTTPException(status.HTTP_409_CONFLICT, f"Dispute is already '{dispute.status.value}'")
++    if as_utc(dispute.response_due_at) < datetime.now(UTC):
++        raise HTTPException(status.HTTP_409_CONFLICT, "The response deadline for this dispute has passed")
++    report = validate_defence(dispute)
++    if not report.ready:
++        raise HTTPException(
++            422,
++            {"message": "Evidence does not meet submission requirements", "validation": _report_out(report).model_dump()},
++        )
++    _transition(dispute, DisputeStatus.UNDER_REVIEW, user, body.note, db)
++    audit(db, user, "dispute.submit", "dispute", dispute.id)
++    await db.flush()
++    return _out(await load_dispute(db, user, dispute.id))
++
++
++@router.post("/{dispute_id}/accept", response_model=DisputeOut)
++async def accept_liability(dispute_id: uuid.UUID, body: NoteIn, db: DB, user: CurrentUser) -> DisputeOut:
++    """Merchant concedes: Open -> Lost."""
++    dispute = await load_dispute(db, user, dispute_id, lock=True)
++    if dispute.status != DisputeStatus.OPEN:
++        # Wrong state is a conflict regardless of role (Under Review -> Lost is an admin-only decision).
++        raise HTTPException(status.HTTP_409_CONFLICT, f"Dispute is already '{dispute.status.value}'")
++    _transition(dispute, DisputeStatus.LOST, user, body.note or "Liability accepted by merchant", db)
++    audit(db, user, "dispute.accept_liability", "dispute", dispute.id)
++    await db.flush()
++    return _out(await load_dispute(db, user, dispute.id))
++
++
++@router.post("/{dispute_id}/resolve", response_model=DisputeOut)
++async def resolve(dispute_id: uuid.UUID, body: ResolveIn, db: DB, admin: AdminUser) -> DisputeOut:
++    """Record the network's decision: Under Review -> Won | Lost (administrators only)."""
++    dispute = await load_dispute(db, admin, dispute_id, lock=True)
++    _transition(dispute, body.outcome, admin, body.note, db)
++    audit(db, admin, "dispute.resolve", "dispute", dispute.id, outcome=body.outcome.value)
++    await db.flush()
++    return _out(await load_dispute(db, admin, dispute.id))
+diff --git a/app/api/endpoints/reason_codes.py b/app/api/endpoints/reason_codes.py
+new file mode 100644
+index 0000000..1179875
+--- /dev/null
++++ b/app/api/endpoints/reason_codes.py
+@@ -0,0 +1,19 @@
++from fastapi import APIRouter
++
++from app.api.deps import CurrentUser
++from app.models.enums import ClaimType, Network
++from app.schemas.schemas import ReasonCodeOut
++from app.services.reason_codes import list_reason_codes, resolve_reason_code
++
++router = APIRouter()
++
++
++@router.get("", response_model=list[ReasonCodeOut])
++async def reason_codes(_: CurrentUser, network: Network | None = None) -> list[ReasonCodeOut]:
++    return [ReasonCodeOut(**rc.__dict__) for rc in list_reason_codes(network)]
++
++
++@router.get("/resolve", response_model=ReasonCodeOut)
++async def resolve(_: CurrentUser, network: Network, claim_type: ClaimType) -> ReasonCodeOut:
++    """Which code would be assigned for this claim on this network."""
++    return ReasonCodeOut(**resolve_reason_code(network, claim_type).__dict__)
+diff --git a/app/api/router.py b/app/api/router.py
+index 9d3f5fc..53773a3 100644
+--- a/app/api/router.py
++++ b/app/api/router.py
+@@ -1,15 +1,16 @@
+ from fastapi import APIRouter
+ 
+-# The below code is commented out because it is not used in the current implementation. 
+-# Uncomment  when the corresponding endpoints are implemented.:
+-# from app.api.endpoints import users, auth
+-#
+-# api_router.include_router(auth.router, prefix="/auth", tags=["auth"])
+-# api_router.include_router(users.router, prefix="/users", tags=["users"])
++from app.api.endpoints import auth, cards, disputes, reason_codes
+ 
+ api_router = APIRouter()
+ 
+ 
+ @api_router.get("/health", tags=["health"])
+ async def health_check() -> dict[str, str]:
+-    return {"status": "ok"}
+\ No newline at end of file
++    return {"status": "ok"}
++
++
++api_router.include_router(auth.router, prefix="/auth", tags=["auth"])
++api_router.include_router(cards.router, prefix="/cards", tags=["cards"])
++api_router.include_router(disputes.router, prefix="/disputes", tags=["disputes"])
++api_router.include_router(reason_codes.router, prefix="/reason-codes", tags=["reason-codes"])
+diff --git a/app/cli.py b/app/cli.py
+new file mode 100644
+index 0000000..478f628
+--- /dev/null
++++ b/app/cli.py
+@@ -0,0 +1,88 @@
++"""Operational commands.
++
++    python -m app.cli generate-keys
++    python -m app.cli create-admin EMAIL            (password via prompt or GUARDCARD_ADMIN_PASSWORD)
++    python -m app.cli rotate-keys [--batch-size N]  (re-wrap all data keys under the active key)
++"""
++
++import argparse
++import asyncio
++import base64
++import getpass
++import os
++import secrets
++import sys
++
++from sqlalchemy import select
++
++from app.core.crypto import Envelope, get_crypto
++from app.core.security import hash_password
++from app.db.session import AsyncSessionLocal
++from app.models.enums import Role
++from app.models.models import Card, Evidence, User
++
++
++def generate_keys() -> None:
++    print("# Add to your environment / secrets manager (never commit these):")
++    print(f"SECRET_KEY={secrets.token_urlsafe(48)}")
++    print(f"ENCRYPTION_KEYS=v1:{base64.b64encode(os.urandom(32)).decode()}")
++    print("ENCRYPTION_ACTIVE_KEY_ID=v1")
++    print(f"FINGERPRINT_KEY={base64.b64encode(os.urandom(32)).decode()}")
++
++
++async def create_admin(email: str, password: str) -> None:
++    if len(password) < 12:
++        sys.exit("Password must be at least 12 characters")
++    async with AsyncSessionLocal() as db:
++        existing = (await db.execute(select(User).where(User.email == email.lower()))).scalar_one_or_none()
++        if existing:
++            sys.exit(f"User {email} already exists")
++        db.add(User(email=email.lower(), hashed_password=hash_password(password), role=Role.ADMIN))
++        await db.commit()
++    print(f"Created admin {email}")
++
++
++async def rotate_keys(batch_size: int) -> None:
++    crypto = get_crypto()
++    total = 0
++    for model in (Card, Evidence):
++        while True:
++            async with AsyncSessionLocal() as db:
++                rows = (
++                    await db.execute(
++                        select(model).where(model.enc_key_id != crypto.active_key_id).limit(batch_size)
++                    )
++                ).scalars().all()
++                if not rows:
++                    break
++                for row in rows:
++                    new = crypto.rewrap(Envelope(row.enc_key_id, row.enc_wrapped_dek, row.enc_nonce, b""))
++                    row.enc_key_id, row.enc_wrapped_dek = new.key_id, new.wrapped_dek
++                await db.commit()
++                total += len(rows)
++    print(f"Re-wrapped {total} record(s) under key '{crypto.active_key_id}'. "
++          "Before removing an old key from ENCRYPTION_KEYS: (1) restart every running app instance so it\n"
++          "wraps new data under the active key, (2) re-run this command and confirm it reports 0.")
++
++
++def main() -> None:
++    parser = argparse.ArgumentParser(prog="app.cli")
++    sub = parser.add_subparsers(dest="cmd", required=True)
++    sub.add_parser("generate-keys")
++    p = sub.add_parser("create-admin")
++    p.add_argument("email")
++    p = sub.add_parser("rotate-keys")
++    p.add_argument("--batch-size", type=int, default=500)
++    args = parser.parse_args()
++
++    if args.cmd == "generate-keys":
++        generate_keys()
++    elif args.cmd == "create-admin":
++        password = os.environ.get("GUARDCARD_ADMIN_PASSWORD") or getpass.getpass("Password: ")
++        asyncio.run(create_admin(args.email, password))
++    elif args.cmd == "rotate-keys":
++        asyncio.run(rotate_keys(args.batch_size))
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/app/core/config.py b/app/core/config.py
+index 88f5584..364e2f8 100644
+--- a/app/core/config.py
++++ b/app/core/config.py
+@@ -1,11 +1,14 @@
++from typing import Literal
++
+ from pydantic_settings import BaseSettings, SettingsConfigDict
+ 
+ 
+ class Settings(BaseSettings):
+     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+ 
+-    PROJECT_NAME: str = "app"
++    PROJECT_NAME: str = "GuardCard"
+     API_V1_PREFIX: str = "/api/v1"
++    ENVIRONMENT: Literal["development", "test", "production"] = "development"
+ 
+     # Must use an async driver, e.g. postgresql+asyncpg://user:pass@host:5432/dbname
+     DATABASE_URL: str = "postgresql+asyncpg://postgres:postgres@localhost:5432/app"
+@@ -13,6 +16,35 @@ class Settings(BaseSettings):
+     # Comma-separated list of allowed origins, e.g. "http://localhost:3000,https://example.com"
+     BACKEND_CORS_ORIGINS: str = "*"
+ 
++    # --- Auth -------------------------------------------------------------
++    # HS256 signing key for access tokens. Generate: python -c "import secrets; print(secrets.token_urlsafe(48))"
++    SECRET_KEY: str = ""
++    ACCESS_TOKEN_EXPIRE_MINUTES: int = 30
++
++    # --- Cryptography / key management -------------------------------------
++    # Key-encryption keys (KEKs), comma-separated "key_id:base64(32 bytes)" pairs.
++    # Old keys must stay listed until every record has been re-wrapped (see
++    # `python -m app.cli rotate-keys`). Generate one with:
++    #   python -c "import os,base64; print('v1:' + base64.b64encode(os.urandom(32)).decode())"
++    ENCRYPTION_KEYS: str = ""
++    # Which key in ENCRYPTION_KEYS wraps newly created data keys.
++    ENCRYPTION_ACTIVE_KEY_ID: str = ""
++    # base64(32+ bytes) HMAC key for PAN fingerprints. Deliberately separate from the
++    # encryption keys: it must never be derivable from, or used as, an encryption key.
++    FINGERPRINT_KEY: str = ""
++
++    # Days a merchant has to respond after a dispute is opened (network deadlines vary).
++    DISPUTE_RESPONSE_DAYS: int = 30
++
++    # --- Evidence storage --------------------------------------------------
++    EVIDENCE_STORAGE_BACKEND: Literal["local", "s3"] = "local"
++    EVIDENCE_LOCAL_DIR: str = "./data/evidence"
++    EVIDENCE_S3_BUCKET: str = ""
++    EVIDENCE_S3_PREFIX: str = "evidence/"
++    EVIDENCE_S3_ENDPOINT_URL: str | None = None  # e.g. MinIO / localstack
++    EVIDENCE_MAX_FILE_BYTES: int = 4 * 1024 * 1024  # per file
++    EVIDENCE_MAX_FILES_PER_DISPUTE: int = 50
++
+     @property
+     def cors_origins(self) -> list[str]:
+         if self.BACKEND_CORS_ORIGINS == "*":
+@@ -20,4 +52,4 @@ class Settings(BaseSettings):
+         return [origin.strip() for origin in self.BACKEND_CORS_ORIGINS.split(",") if origin.strip()]
+ 
+ 
+-settings = Settings()
+\ No newline at end of file
++settings = Settings()
+diff --git a/app/core/crypto.py b/app/core/crypto.py
+new file mode 100644
+index 0000000..dadd4dc
+--- /dev/null
++++ b/app/core/crypto.py
+@@ -0,0 +1,175 @@
++"""Envelope encryption (AES-256-GCM) with versioned key-encryption keys.
++
++Design
++------
++* Every protected value gets its own random 256-bit data key (DEK).
++* The value is encrypted with the DEK (AES-256-GCM, random 96-bit nonce, caller
++  supplied AAD binding the ciphertext to its record).
++* The DEK is wrapped (also AES-256-GCM) by a master key-encryption key (KEK)
++  identified by ``key_id``. KEKs come from configuration, so swapping in a KMS
++  means implementing ``KeyProvider`` and nothing else changes.
++* Rotation: add a new KEK, make it active, then ``rewrap`` every envelope. Only
++  the small wrapped DEK is re-encrypted; payload ciphertext is untouched.
++
++Plaintext PANs never reach this module's storage side effects: callers receive
++an ``Envelope`` and persist its fields.
++"""
++
++from __future__ import annotations
++
++import base64
++import binascii
++import hashlib
++import hmac
++import os
++from dataclasses import dataclass
++from functools import lru_cache
++from typing import Protocol
++
++from cryptography.exceptions import InvalidTag
++from cryptography.hazmat.primitives.ciphers.aead import AESGCM
++
++from app.core.config import settings
++
++KEY_BYTES = 32
++NONCE_BYTES = 12
++
++
++class CryptoError(Exception):
++    """Raised for any configuration or decryption failure. Never includes plaintext."""
++
++
++@dataclass(frozen=True)
++class Envelope:
++    key_id: str
++    wrapped_dek: bytes  # nonce || AES-GCM(KEK, dek)
++    nonce: bytes
++    ciphertext: bytes
++
++
++class KeyProvider(Protocol):
++    active_key_id: str
++
++    def wrap(self, key_id: str, dek: bytes) -> bytes: ...
++
++    def unwrap(self, key_id: str, wrapped: bytes) -> bytes: ...
++
++
++class StaticKeyProvider:
++    """KEKs held in process memory, loaded from configuration."""
++
++    def __init__(self, keys: dict[str, bytes], active_key_id: str) -> None:
++        if not keys:
++            raise CryptoError("No encryption keys configured")
++        if active_key_id not in keys:
++            raise CryptoError("ENCRYPTION_ACTIVE_KEY_ID is not present in ENCRYPTION_KEYS")
++        for key_id, key in keys.items():
++            if len(key) != KEY_BYTES:
++                raise CryptoError(f"Encryption key '{key_id}' must be exactly {KEY_BYTES} bytes")
++        self._keys = keys
++        self.active_key_id = active_key_id
++
++    def _aead(self, key_id: str) -> AESGCM:
++        try:
++            return AESGCM(self._keys[key_id])
++        except KeyError:
++            raise CryptoError(f"Unknown encryption key id '{key_id}'") from None
++
++    def wrap(self, key_id: str, dek: bytes) -> bytes:
++        nonce = os.urandom(NONCE_BYTES)
++        return nonce + self._aead(key_id).encrypt(nonce, dek, key_id.encode())
++
++    def unwrap(self, key_id: str, wrapped: bytes) -> bytes:
++        nonce, ct = wrapped[:NONCE_BYTES], wrapped[NONCE_BYTES:]
++        try:
++            return self._aead(key_id).decrypt(nonce, ct, key_id.encode())
++        except InvalidTag:
++            raise CryptoError("Data key unwrap failed (wrong or corrupted key)") from None
++
++
++def parse_keys(raw: str) -> dict[str, bytes]:
++    keys: dict[str, bytes] = {}
++    for item in filter(None, (p.strip() for p in raw.split(","))):
++        key_id, sep, b64 = item.partition(":")
++        if not sep or not key_id or not b64:
++            raise CryptoError("ENCRYPTION_KEYS entries must look like 'key_id:base64key'")
++        try:
++            keys[key_id] = base64.b64decode(b64, validate=True)
++        except (binascii.Error, ValueError):
++            raise CryptoError(f"Encryption key '{key_id}' is not valid base64") from None
++    return keys
++
++
++class Crypto:
++    def __init__(self, provider: KeyProvider) -> None:
++        self._provider = provider
++
++    @property
++    def active_key_id(self) -> str:
++        return self._provider.active_key_id
++
++    def encrypt(self, plaintext: bytes, aad: bytes) -> Envelope:
++        dek = AESGCM.generate_key(bit_length=256)
++        nonce = os.urandom(NONCE_BYTES)
++        ciphertext = AESGCM(dek).encrypt(nonce, plaintext, aad)
++        key_id = self._provider.active_key_id
++        return Envelope(key_id, self._provider.wrap(key_id, dek), nonce, ciphertext)
++
++    def decrypt(self, env: Envelope, aad: bytes) -> bytes:
++        dek = self._provider.unwrap(env.key_id, env.wrapped_dek)
++        try:
++            return AESGCM(dek).decrypt(env.nonce, env.ciphertext, aad)
++        except InvalidTag:
++            # Wrong AAD (record swapped) or tampered ciphertext.
++            raise CryptoError("Decryption failed (tampered data or mismatched record)") from None
++
++    def rewrap(self, env: Envelope) -> Envelope:
++        """Re-wrap the data key under the active KEK. Payload ciphertext is unchanged."""
++        if env.key_id == self._provider.active_key_id:
++            return env
++        dek = self._provider.unwrap(env.key_id, env.wrapped_dek)
++        key_id = self._provider.active_key_id
++        return Envelope(key_id, self._provider.wrap(key_id, dek), env.nonce, env.ciphertext)
++
++
++def fingerprint(value: str, key: bytes) -> str:
++    """Keyed, deterministic digest used for duplicate detection / lookup.
++
++    HMAC (not a bare hash): a PAN has ~10^15 possibilities, so an unkeyed hash is
++    brute-forceable. The key is separate from every encryption key.
++    """
++    return hmac.new(key, value.encode(), hashlib.sha256).hexdigest()
++
++
++def load_fingerprint_key(raw: str) -> bytes:
++    try:
++        key = base64.b64decode(raw, validate=True)
++    except (binascii.Error, ValueError):
++        raise CryptoError("FINGERPRINT_KEY is not valid base64") from None
++    if len(key) < 32:
++        raise CryptoError("FINGERPRINT_KEY must decode to at least 32 bytes")
++    return key
++
++
++@lru_cache
++def get_crypto() -> Crypto:
++    keys = parse_keys(settings.ENCRYPTION_KEYS)
++    return Crypto(StaticKeyProvider(keys, settings.ENCRYPTION_ACTIVE_KEY_ID))
++
++
++@lru_cache
++def get_fingerprint_key() -> bytes:
++    return load_fingerprint_key(settings.FINGERPRINT_KEY)
++
++
++def validate_security_config() -> None:
++    """Fail fast at startup. Raises CryptoError/RuntimeError on bad configuration."""
++    get_crypto()
++    get_fingerprint_key()
++    if len(settings.SECRET_KEY) < 32:
++        raise RuntimeError("SECRET_KEY must be set to at least 32 characters")
++    if settings.ENVIRONMENT == "production":
++        if "*" in settings.cors_origins:
++            raise RuntimeError("BACKEND_CORS_ORIGINS must not be '*' in production")
++        if settings.EVIDENCE_STORAGE_BACKEND == "s3" and not settings.EVIDENCE_S3_BUCKET:
++            raise RuntimeError("EVIDENCE_S3_BUCKET is required for the s3 evidence backend")
+diff --git a/app/core/errors.py b/app/core/errors.py
+new file mode 100644
+index 0000000..ff15cfc
+--- /dev/null
++++ b/app/core/errors.py
+@@ -0,0 +1,38 @@
++from fastapi import FastAPI, Request
++from fastapi.exceptions import RequestValidationError
++from fastapi.responses import JSONResponse
++from starlette.middleware.base import BaseHTTPMiddleware
++
++from app.core.config import settings
++
++
++async def _validation_handler(_: Request, exc: RequestValidationError) -> JSONResponse:
++    """FastAPI's default 422 body echoes the rejected ``input`` -- which for the tokenize
++    endpoint would be the raw PAN (or a CVV). Return only location + message + type."""
++    errors = [{"loc": list(e["loc"]), "msg": e["msg"], "type": e["type"]} for e in exc.errors()]
++    return JSONResponse(status_code=422, content={"detail": errors})
++
++
++# Headroom over the per-file limit for multipart framing and form fields.
++_REQUEST_OVERHEAD_BYTES = 64 * 1024
++
++
++class SecurityHeadersMiddleware(BaseHTTPMiddleware):
++    async def dispatch(self, request: Request, call_next):
++        # Refuse oversized bodies up front: Starlette would otherwise spool the whole upload to
++        # disk before our per-file check runs. Bodies sent without Content-Length (chunked) are
++        # not covered here; cap those at the reverse proxy (e.g. nginx client_max_body_size).
++        declared = request.headers.get("content-length")
++        if declared and declared.isdigit() and int(declared) > settings.EVIDENCE_MAX_FILE_BYTES + _REQUEST_OVERHEAD_BYTES:
++            return JSONResponse(status_code=413, content={"detail": "Request body too large"})
++        response = await call_next(request)
++        response.headers.setdefault("Cache-Control", "no-store")
++        response.headers.setdefault("X-Content-Type-Options", "nosniff")
++        response.headers.setdefault("X-Frame-Options", "DENY")
++        response.headers.setdefault("Referrer-Policy", "no-referrer")
++        return response
++
++
++def install(app: FastAPI) -> None:
++    app.add_exception_handler(RequestValidationError, _validation_handler)
++    app.add_middleware(SecurityHeadersMiddleware)
+diff --git a/app/core/security.py b/app/core/security.py
+new file mode 100644
+index 0000000..5803889
+--- /dev/null
++++ b/app/core/security.py
+@@ -0,0 +1,44 @@
++import base64
++import hashlib
++from datetime import UTC, datetime, timedelta
++
++import bcrypt
++from jose import JWTError, jwt
++
++from app.core.config import settings
++
++ALGORITHM = "HS256"
++
++
++def _prehash(password: str) -> bytes:
++    # bcrypt silently truncates (or, in bcrypt>=5, rejects) input over 72 bytes.
++    # SHA-256 + base64 gives a fixed 44-byte, NUL-free input, so long passphrases
++    # keep their full entropy.
++    return base64.b64encode(hashlib.sha256(password.encode()).digest())
++
++
++def hash_password(password: str) -> str:
++    return bcrypt.hashpw(_prehash(password), bcrypt.gensalt(rounds=12)).decode()
++
++
++def verify_password(password: str, hashed: str) -> bool:
++    try:
++        return bcrypt.checkpw(_prehash(password), hashed.encode())
++    except ValueError:
++        return False
++
++
++# Used to equalise timing when the account doesn't exist (avoids user enumeration).
++DUMMY_HASH = hash_password("guardcard-dummy-password")
++
++
++def create_access_token(subject: str, role: str, expires_minutes: int | None = None) -> str:
++    expire = datetime.now(UTC) + timedelta(minutes=expires_minutes or settings.ACCESS_TOKEN_EXPIRE_MINUTES)
++    return jwt.encode({"sub": subject, "role": role, "exp": expire}, settings.SECRET_KEY, algorithm=ALGORITHM)
++
++
++def decode_access_token(token: str) -> dict | None:
++    try:
++        return jwt.decode(token, settings.SECRET_KEY, algorithms=[ALGORITHM])
++    except JWTError:
++        return None
+diff --git a/app/db/base.py b/app/db/base.py
+index dea696a..1b19292 100644
+--- a/app/db/base.py
++++ b/app/db/base.py
+@@ -31,5 +31,5 @@ class Base(DeclarativeBase):
+ 
+ 
+ # Import all model modules here so they register on Base.metadata and
+-# Alembic autogenerate can see them, e.g.:
+-# from app.models.user import User  # noqa: F401
+\ No newline at end of file
++# Alembic autogenerate can see them.
++from app.models import models  # noqa: E402,F401
+\ No newline at end of file
+diff --git a/app/main.py b/app/main.py
+index 69a7fc5..c4f52fc 100644
+--- a/app/main.py
++++ b/app/main.py
+@@ -1,14 +1,28 @@
++from contextlib import asynccontextmanager
++
+ from fastapi import FastAPI
+ from fastapi.middleware.cors import CORSMiddleware
+ 
+ from app.api.router import api_router
++from app.core import errors
+ from app.core.config import settings
++from app.core.crypto import validate_security_config
++
++
++@asynccontextmanager
++async def lifespan(_: FastAPI):
++    # Refuse to start with missing/weak keys rather than failing on the first card.
++    validate_security_config()
++    yield
+ 
+ 
+ def create_app() -> FastAPI:
+     app = FastAPI(
+         title=settings.PROJECT_NAME,
++        description="Compliance-first chargeback and dispute management API.",
++        version="0.1.0",
+         openapi_url=f"{settings.API_V1_PREFIX}/openapi.json",
++        lifespan=lifespan,
+     )
+ 
+     app.add_middleware(
+@@ -18,6 +32,7 @@ def create_app() -> FastAPI:
+         allow_methods=["*"],
+         allow_headers=["*"],
+     )
++    errors.install(app)
+ 
+     app.include_router(api_router, prefix=settings.API_V1_PREFIX)
+ 
+@@ -30,4 +45,4 @@ app = create_app()
+ if __name__ == "__main__":
+     import uvicorn
+ 
+-    uvicorn.run("app.main:app", host="0.0.0.0", port=8000, reload=True)
+\ No newline at end of file
++    uvicorn.run("app.main:app", host="0.0.0.0", port=8000, reload=True)
+diff --git a/app/models/__init__.py b/app/models/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/app/models/enums.py b/app/models/enums.py
+new file mode 100644
+index 0000000..2f8c661
+--- /dev/null
++++ b/app/models/enums.py
+@@ -0,0 +1,49 @@
++import enum
++
++
++class Role(str, enum.Enum):
++    MERCHANT = "merchant"
++    ADMIN = "admin"
++
++
++class Network(str, enum.Enum):
++    VISA = "visa"
++    MASTERCARD = "mastercard"
++
++
++class DisputeStatus(str, enum.Enum):
++    OPEN = "open"
++    UNDER_REVIEW = "under_review"
++    WON = "won"
++    LOST = "lost"
++
++
++class ClaimType(str, enum.Enum):
++    """Network-agnostic description of what the cardholder is claiming."""
++
++    UNAUTHORIZED_CARD_ABSENT = "unauthorized_card_absent"
++    UNAUTHORIZED_CARD_PRESENT = "unauthorized_card_present"
++    COUNTERFEIT_EMV_LIABILITY_SHIFT = "counterfeit_emv_liability_shift"
++    CARDHOLDER_NOT_RECOGNIZED = "cardholder_not_recognized"
++    GOODS_NOT_RECEIVED = "goods_not_received"
++    NOT_AS_DESCRIBED_OR_DEFECTIVE = "not_as_described_or_defective"
++    CANCELLED_RECURRING = "cancelled_recurring"
++    CREDIT_NOT_PROCESSED = "credit_not_processed"
++    DUPLICATE_PROCESSING = "duplicate_processing"
++    INCORRECT_AMOUNT = "incorrect_amount"
++    LATE_PRESENTMENT = "late_presentment"
++    NO_AUTHORIZATION = "no_authorization"
++
++
++class EvidenceCategory(str, enum.Enum):
++    RECEIPT = "receipt"
++    INVOICE = "invoice"
++    SHIPPING_PROOF = "shipping_proof"  # carrier tracking / proof of delivery
++    DELIVERY_SIGNATURE = "delivery_signature"
++    DIGITAL_ACCESS_LOG = "digital_access_log"  # downloads, logins, usage logs
++    CUSTOMER_COMMUNICATION = "customer_communication"
++    AUTHORIZATION_RECORD = "authorization_record"  # AVS/CVV result, 3DS, auth log
++    TERMS_AND_POLICIES = "terms_and_policies"  # refund / cancellation policy, T&Cs
++    PRIOR_TRANSACTION_HISTORY = "prior_transaction_history"
++    REFUND_RECORD = "refund_record"
++    OTHER = "other"
+diff --git a/app/models/models.py b/app/models/models.py
+new file mode 100644
+index 0000000..04f3ac6
+--- /dev/null
++++ b/app/models/models.py
+@@ -0,0 +1,165 @@
++import uuid
++from datetime import UTC, date, datetime
++
++from sqlalchemy import (
++    JSON,
++    BigInteger,
++    Boolean,
++    Date,
++    DateTime,
++    Enum,
++    ForeignKey,
++    Index,
++    Integer,
++    LargeBinary,
++    String,
++    Text,
++    UniqueConstraint,
++    Uuid,
++)
++from sqlalchemy.orm import Mapped, mapped_column, relationship
++
++from app.db.base import Base
++from app.models.enums import ClaimType, DisputeStatus, EvidenceCategory, Network, Role
++
++
++def utcnow() -> datetime:
++    return datetime.now(UTC)
++
++
++def as_utc(dt: datetime) -> datetime:
++    """Normalise a datetime that may have lost its tzinfo (e.g. SQLite) to aware UTC."""
++    return dt if dt.tzinfo else dt.replace(tzinfo=UTC)
++
++
++def _enum(e: type) -> Enum:
++    # Stored as VARCHAR holding the enum *value* (no native PG enum: those are painful to migrate).
++    return Enum(e, native_enum=False, length=40, values_callable=lambda x: [m.value for m in x])
++
++
++class TimestampMixin:
++    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
++    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
++
++
++class User(Base, TimestampMixin):
++    __tablename__ = "users"
++
++    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
++    email: Mapped[str] = mapped_column(String(320), unique=True, index=True)
++    hashed_password: Mapped[str] = mapped_column(String(128))
++    role: Mapped[Role] = mapped_column(_enum(Role), default=Role.MERCHANT)
++    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
++
++
++class Card(Base, TimestampMixin):
++    """A tokenised card. The PAN exists only inside the AES-256-GCM envelope."""
++
++    __tablename__ = "cards"
++    __table_args__ = (UniqueConstraint("owner_id", "fingerprint", name="uq_cards_owner_fingerprint"),)
++
++    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
++    token: Mapped[str] = mapped_column(String(64), unique=True, index=True)
++    owner_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"), index=True)
++    fingerprint: Mapped[str] = mapped_column(String(64))  # HMAC-SHA256(PAN)
++    brand: Mapped[str] = mapped_column(String(20))
++    last4: Mapped[str] = mapped_column(String(4))
++
++    enc_key_id: Mapped[str] = mapped_column(String(64), index=True)
++    enc_wrapped_dek: Mapped[bytes] = mapped_column(LargeBinary)
++    enc_nonce: Mapped[bytes] = mapped_column(LargeBinary)
++    enc_ciphertext: Mapped[bytes] = mapped_column(LargeBinary)
++
++
++class Dispute(Base, TimestampMixin):
++    __tablename__ = "disputes"
++    __table_args__ = (
++        Index("ix_disputes_owner_id_status", "owner_id", "status"),
++        UniqueConstraint("owner_id", "transaction_id", name="uq_disputes_owner_transaction"),
++    )
++
++    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
++    owner_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"), index=True)
++    card_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("cards.id"), index=True)
++
++    network: Mapped[Network] = mapped_column(_enum(Network))
++    claim_type: Mapped[ClaimType] = mapped_column(_enum(ClaimType))
++    reason_code: Mapped[str] = mapped_column(String(10))
++    reason_title: Mapped[str] = mapped_column(String(120))
++
++    transaction_id: Mapped[str] = mapped_column(String(64))
++    transaction_date: Mapped[date] = mapped_column(Date)
++    amount_minor: Mapped[int] = mapped_column(BigInteger)  # minor units, e.g. cents
++    currency: Mapped[str] = mapped_column(String(3))
++    description: Mapped[str | None] = mapped_column(Text, nullable=True)
++    # ip_address, device_id, account_id, shipping_address, is_physical_goods
++    transaction_signals: Mapped[dict] = mapped_column(JSON, default=dict)
++    # [{transaction_id, date, ip_address, device_id, account_id, shipping_address, undisputed}]
++    prior_transactions: Mapped[list] = mapped_column(JSON, default=list)
++
++    status: Mapped[DisputeStatus] = mapped_column(_enum(DisputeStatus), default=DisputeStatus.OPEN, index=True)
++    response_due_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
++    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
++
++    card: Mapped[Card] = relationship(lazy="joined")
++    events: Mapped[list["DisputeEvent"]] = relationship(
++        back_populates="dispute", order_by="DisputeEvent.created_at", lazy="selectin"
++    )
++    evidence: Mapped[list["Evidence"]] = relationship(
++        back_populates="dispute", order_by="Evidence.created_at", lazy="selectin"
++    )
++
++
++class DisputeEvent(Base):
++    """Append-only history of every state transition."""
++
++    __tablename__ = "dispute_events"
++
++    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
++    dispute_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("disputes.id"), index=True)
++    from_status: Mapped[DisputeStatus | None] = mapped_column(_enum(DisputeStatus), nullable=True)
++    to_status: Mapped[DisputeStatus] = mapped_column(_enum(DisputeStatus))
++    actor_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"))
++    note: Mapped[str | None] = mapped_column(Text, nullable=True)
++    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
++
++    dispute: Mapped[Dispute] = relationship(back_populates="events")
++
++
++class Evidence(Base):
++    __tablename__ = "evidence"
++    __table_args__ = (UniqueConstraint("dispute_id", "sha256", name="uq_evidence_dispute_sha256"),)
++
++    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
++    dispute_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("disputes.id"), index=True)
++    uploaded_by: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"))
++    category: Mapped[EvidenceCategory] = mapped_column(_enum(EvidenceCategory))
++    original_filename: Mapped[str] = mapped_column(String(255))
++    content_type: Mapped[str] = mapped_column(String(100))
++    size_bytes: Mapped[int] = mapped_column(Integer)
++    sha256: Mapped[str] = mapped_column(String(64))  # of the plaintext, for integrity + dedupe
++    storage_key: Mapped[str] = mapped_column(String(128), unique=True)  # opaque, never user-derived
++
++    enc_key_id: Mapped[str] = mapped_column(String(64), index=True)
++    enc_wrapped_dek: Mapped[bytes] = mapped_column(LargeBinary)
++    enc_nonce: Mapped[bytes] = mapped_column(LargeBinary)
++    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
++
++    dispute: Mapped[Dispute] = relationship(back_populates="evidence")
++
++
++class AuditLog(Base):
++    """Append-only security audit trail. Must never contain PANs or secrets."""
++
++    __tablename__ = "audit_logs"
++
++    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
++    actor_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"), nullable=True, index=True)
++    action: Mapped[str] = mapped_column(String(64), index=True)
++    resource_type: Mapped[str] = mapped_column(String(32))
++    resource_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
++    detail: Mapped[dict] = mapped_column(JSON, default=dict)
++    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
++
++
++__all__ = ["AuditLog", "Card", "Dispute", "DisputeEvent", "Evidence", "User"]
+diff --git a/app/schemas/__init__.py b/app/schemas/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/app/schemas/schemas.py b/app/schemas/schemas.py
+new file mode 100644
+index 0000000..2ba0e25
+--- /dev/null
++++ b/app/schemas/schemas.py
+@@ -0,0 +1,188 @@
++import uuid
++from datetime import date, datetime
++from typing import Annotated
++
++from pydantic import BaseModel, ConfigDict, EmailStr, Field, StringConstraints, field_validator
++
++from app.models.enums import ClaimType, DisputeStatus, EvidenceCategory, Network, Role
++
++
++class _Strict(BaseModel):
++    # Unknown fields are rejected -- notably this is what turns a stray "cvv" into a 422
++    # instead of silently accepting sensitive authentication data.
++    model_config = ConfigDict(extra="forbid")
++
++
++class _Out(BaseModel):
++    model_config = ConfigDict(from_attributes=True)
++
++
++# --- auth ---------------------------------------------------------------------
++class RegisterRequest(_Strict):
++    email: EmailStr
++    password: str = Field(min_length=12, max_length=128)
++
++
++class UserOut(_Out):
++    id: uuid.UUID
++    email: EmailStr
++    role: Role
++    created_at: datetime
++
++
++class TokenOut(BaseModel):
++    access_token: str
++    token_type: str = "bearer"
++
++
++# --- cards ----------------------------------------------------------------------
++class TokenizeRequest(_Strict):
++    pan: str = Field(min_length=13, max_length=23, repr=False)  # allows spaces/dashes
++    exp_month: int = Field(ge=1, le=12)
++    exp_year: int = Field(ge=2000, le=2100)
++
++
++class CardOut(_Out):
++    token: str
++    brand: str
++    last4: str
++    created_at: datetime
++
++
++# --- disputes ---------------------------------------------------------------------
++class TransactionSignals(_Strict):
++    ip_address: str | None = Field(default=None, max_length=64)
++    device_id: str | None = Field(default=None, max_length=128)
++    account_id: str | None = Field(default=None, max_length=128)
++    shipping_address: str | None = Field(default=None, max_length=500)
++    is_physical_goods: bool = False
++
++
++class DisputeCreate(_Strict):
++    card_token: str = Field(max_length=64)
++    transaction_id: Annotated[str, StringConstraints(min_length=1, max_length=64, strip_whitespace=True)]
++    transaction_date: date
++    amount_minor: int = Field(gt=0, le=10**12)
++    currency: Annotated[str, StringConstraints(min_length=3, max_length=3, to_upper=True, pattern=r"^[A-Za-z]{3}$")]
++    claim_type: ClaimType
++    description: str | None = Field(default=None, max_length=2000)
++    transaction_signals: TransactionSignals = Field(default_factory=TransactionSignals)
++
++    @field_validator("transaction_date")
++    @classmethod
++    def _not_future(cls, v: date) -> date:
++        if v > date.today():
++            raise ValueError("transaction_date cannot be in the future")
++        return v
++
++
++class PriorTransaction(_Strict):
++    transaction_id: Annotated[str, StringConstraints(min_length=1, max_length=64, strip_whitespace=True)]
++    date: date
++    ip_address: str | None = Field(default=None, max_length=64)
++    device_id: str | None = Field(default=None, max_length=128)
++    account_id: str | None = Field(default=None, max_length=128)
++    shipping_address: str | None = Field(default=None, max_length=500)
++    undisputed: bool = True
++
++
++class PriorTransactionsIn(_Strict):
++    prior_transactions: list[PriorTransaction] = Field(max_length=25)
++
++
++class EvidenceOut(_Out):
++    id: uuid.UUID
++    category: EvidenceCategory
++    original_filename: str
++    content_type: str
++    size_bytes: int
++    sha256: str
++    created_at: datetime
++
++
++class EventOut(_Out):
++    id: uuid.UUID
++    from_status: DisputeStatus | None
++    to_status: DisputeStatus
++    actor_id: uuid.UUID
++    note: str | None
++    created_at: datetime
++
++
++class DisputeOut(_Out):
++    id: uuid.UUID
++    owner_id: uuid.UUID
++    card_token: str
++    card_last4: str
++    network: Network
++    claim_type: ClaimType
++    reason_code: str
++    reason_title: str
++    transaction_id: str
++    transaction_date: date
++    amount_minor: int
++    currency: str
++    description: str | None
++    transaction_signals: dict
++    prior_transactions: list
++    status: DisputeStatus
++    response_due_at: datetime
++    resolved_at: datetime | None
++    created_at: datetime
++    updated_at: datetime
++    evidence: list[EvidenceOut]
++    events: list[EventOut]
++
++
++class DisputeSummary(_Out):
++    id: uuid.UUID
++    network: Network
++    reason_code: str
++    claim_type: ClaimType
++    amount_minor: int
++    currency: str
++    status: DisputeStatus
++    response_due_at: datetime
++    created_at: datetime
++
++
++class DisputePage(BaseModel):
++    items: list[DisputeSummary]
++    total: int
++    limit: int
++    offset: int
++
++
++class NoteIn(_Strict):
++    note: str | None = Field(default=None, max_length=1000)
++
++
++class ResolveIn(_Strict):
++    outcome: Annotated[DisputeStatus, Field(description="won or lost")]
++    note: str | None = Field(default=None, max_length=1000)
++
++    @field_validator("outcome")
++    @classmethod
++    def _terminal(cls, v: DisputeStatus) -> DisputeStatus:
++        if v not in (DisputeStatus.WON, DisputeStatus.LOST):
++            raise ValueError("outcome must be 'won' or 'lost'")
++        return v
++
++
++class CheckOut(BaseModel):
++    rule: str
++    passed: bool
++    detail: str
++
++
++class ValidationOut(BaseModel):
++    ready: bool
++    documentary: CheckOut
++    compelling_evidence_3_0: dict
++
++
++class ReasonCodeOut(BaseModel):
++    network: Network
++    code: str
++    title: str
++    category: str
+diff --git a/app/services/__init__.py b/app/services/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/app/services/audit.py b/app/services/audit.py
+new file mode 100644
+index 0000000..973e0d4
+--- /dev/null
++++ b/app/services/audit.py
+@@ -0,0 +1,26 @@
++from sqlalchemy.ext.asyncio import AsyncSession
++
++from app.models.models import AuditLog, User
++
++
++def audit(
++    db: AsyncSession,
++    actor: User | None,
++    action: str,
++    resource_type: str,
++    resource_id: object | None = None,
++    **detail: object,
++) -> None:
++    """Queue an audit row in the caller's transaction (so it commits/rolls back with the action).
++
++    Never pass PANs, tokens, passwords or file contents in ``detail``.
++    """
++    db.add(
++        AuditLog(
++            actor_id=actor.id if actor else None,
++            action=action,
++            resource_type=resource_type,
++            resource_id=str(resource_id) if resource_id is not None else None,
++            detail={k: str(v) for k, v in detail.items()},
++        )
++    )
+diff --git a/app/services/compelling_evidence.py b/app/services/compelling_evidence.py
+new file mode 100644
+index 0000000..5a2fb5a
+--- /dev/null
++++ b/app/services/compelling_evidence.py
+@@ -0,0 +1,145 @@
++"""Pre-submission validation of a merchant's defence.
++
++Two layers:
++
++1. Documentary check -- at least one uploaded file in a category that supports the
++   claim type (see reason_codes.REQUIRED_EVIDENCE). Applies to every dispute.
++2. Visa Compelling Evidence 3.0 -- for Visa reason 10.4 (Other Fraud, Card-Absent)
++   a merchant can instead prove prior undisputed use of the same card by showing
++   >= 2 historical transactions that share enough identifying data with the
++   disputed one. Satisfying CE 3.0 on its own makes a 10.4 dispute submittable.
++
++Mastercard has no formally named "CE 3.0"; Mastercard disputes get the documentary
++check only.
++
++The thresholds are constants below so they are trivial to adjust. They encode the
++published CE 3.0 criteria as best known (verify against the current Visa rules):
++  * >= 2 prior transactions, undisputed, 120-365 days before the disputed one
++  * each matches the disputed transaction on >= 2 of: IP address, device ID,
++    account/login ID, shipping address
++  * at least one matched element is IP address or device ID
++  * for physical goods, the shipping address must also match
++"""
++
++from dataclasses import dataclass, field
++from datetime import date
++
++from app.models.enums import Network
++from app.models.models import Dispute
++from app.services.reason_codes import required_evidence
++
++CE3_REASON_CODE = "10.4"
++MIN_PRIOR_TRANSACTIONS = 2
++MIN_DAYS_BEFORE = 120
++MAX_DAYS_BEFORE = 365
++MIN_MATCHING_ELEMENTS = 2
++STRONG_ELEMENTS = ("ip_address", "device_id")
++ALL_ELEMENTS = ("ip_address", "device_id", "account_id", "shipping_address")
++
++
++@dataclass
++class Check:
++    rule: str
++    passed: bool
++    detail: str
++
++
++@dataclass
++class ValidationReport:
++    ready: bool
++    documentary: Check
++    ce3_applicable: bool
++    ce3_satisfied: bool
++    ce3_checks: list[Check] = field(default_factory=list)
++
++
++def _norm(value: object) -> str | None:
++    if value is None:
++        return None
++    text = str(value).strip().lower()
++    return text or None
++
++
++def matching_elements(disputed: dict, prior: dict) -> list[str]:
++    out = []
++    for el in ALL_ELEMENTS:
++        a, b = _norm(disputed.get(el)), _norm(prior.get(el))
++        if a is not None and a == b:
++            out.append(el)
++    return out
++
++
++def _check_ce3(dispute: Dispute) -> tuple[bool, list[Check]]:
++    signals = dispute.transaction_signals or {}
++    physical = bool(signals.get("is_physical_goods"))
++    qualifying: list[str] = []
++    problems: list[str] = []
++    seen_ids: set[str] = set()
++
++    for pt in dispute.prior_transactions or []:
++        tid = str(pt.get("transaction_id"))
++        if tid in seen_ids:
++            problems.append(f"{tid}: duplicate entry")
++            continue
++        seen_ids.add(tid)
++        if tid == dispute.transaction_id:
++            problems.append(f"{tid}: is the disputed transaction itself")
++            continue
++        if not pt.get("undisputed", False):
++            problems.append(f"{tid}: not marked undisputed")
++            continue
++        try:
++            days = (dispute.transaction_date - date.fromisoformat(pt["date"])).days
++        except (KeyError, ValueError, TypeError):
++            problems.append(f"{tid}: missing or invalid date")
++            continue
++        if not MIN_DAYS_BEFORE <= days <= MAX_DAYS_BEFORE:
++            problems.append(f"{tid}: {days} days before the disputed transaction (need {MIN_DAYS_BEFORE}-{MAX_DAYS_BEFORE})")
++            continue
++        matched = matching_elements(signals, pt)
++        if len(matched) < MIN_MATCHING_ELEMENTS:
++            problems.append(f"{tid}: only {len(matched)} matching data element(s), need {MIN_MATCHING_ELEMENTS}")
++            continue
++        if not set(matched) & set(STRONG_ELEMENTS):
++            problems.append(f"{tid}: matches must include IP address or device ID")
++            continue
++        if physical and "shipping_address" not in matched:
++            problems.append(f"{tid}: shipping address must match for physical goods")
++            continue
++        qualifying.append(tid)
++
++    count_ok = len(qualifying) >= MIN_PRIOR_TRANSACTIONS
++    checks = [
++        Check(
++            "prior_transactions",
++            count_ok,
++            f"{len(qualifying)} qualifying prior transaction(s), need {MIN_PRIOR_TRANSACTIONS}"
++            + (f". Issues: {'; '.join(problems)}" if problems else ""),
++        )
++    ]
++    return count_ok, checks
++
++
++def validate_defence(dispute: Dispute) -> ValidationReport:
++    categories = {e.category for e in dispute.evidence}
++    accepted, description = required_evidence(dispute.claim_type)
++    have = sorted(c.value for c in categories & accepted)
++    documentary = Check(
++        "documentary_evidence",
++        bool(have),
++        f"Found: {', '.join(have)}" if have else f"Upload at least one file of: {', '.join(sorted(c.value for c in accepted))} ({description})",
++    )
++
++    ce3_applicable = dispute.network == Network.VISA and dispute.reason_code == CE3_REASON_CODE
++    ce3_satisfied, ce3_checks = (False, [])
++    if ce3_applicable:
++        ce3_satisfied, ce3_checks = _check_ce3(dispute)
++
++    return ValidationReport(
++        ready=documentary.passed or ce3_satisfied,
++        documentary=documentary,
++        ce3_applicable=ce3_applicable,
++        ce3_satisfied=ce3_satisfied,
++        ce3_checks=ce3_checks,
++    )
++
+diff --git a/app/services/evidence.py b/app/services/evidence.py
+new file mode 100644
+index 0000000..0588b60
+--- /dev/null
++++ b/app/services/evidence.py
+@@ -0,0 +1,113 @@
++"""Evidence ingestion: validate, encrypt, store."""
++
++import hashlib
++import os
++import re
++import uuid
++
++from sqlalchemy import func, select
++from sqlalchemy.exc import IntegrityError
++from sqlalchemy.ext.asyncio import AsyncSession
++
++from app.core.config import settings
++from app.core.crypto import Envelope, get_crypto
++from app.models.enums import DisputeStatus, EvidenceCategory
++from app.models.models import Dispute, Evidence, User
++from app.services.storage import get_storage
++
++
++class EvidenceError(ValueError):
++    """Client-correctable problem with an upload (maps to 4xx)."""
++
++    def __init__(self, message: str, status_code: int = 422) -> None:
++        super().__init__(message)
++        self.status_code = status_code
++
++
++# magic-number sniffing: never trust the client-declared Content-Type
++_SIGNATURES: list[tuple[bytes, str]] = [
++    (b"%PDF-", "application/pdf"),
++    (b"\x89PNG\r\n\x1a\n", "image/png"),
++    (b"\xff\xd8\xff", "image/jpeg"),
++    (b"II*\x00", "image/tiff"),
++    (b"MM\x00*", "image/tiff"),
++]
++_TEXT_EXTENSIONS = {".txt": "text/plain", ".csv": "text/csv", ".log": "text/plain"}
++
++
++def sniff_content_type(data: bytes, filename: str) -> str | None:
++    for magic, ctype in _SIGNATURES:
++        if data.startswith(magic):
++            return ctype
++    ext = os.path.splitext(filename)[1].lower()
++    if ext in _TEXT_EXTENSIONS and b"\x00" not in data:
++        try:
++            data.decode("utf-8")
++        except UnicodeDecodeError:
++            return None
++        return _TEXT_EXTENSIONS[ext]
++    return None
++
++
++def clean_filename(name: str) -> str:
++    base = os.path.basename(name.replace("\\", "/"))
++    base = re.sub(r"[\x00-\x1f\x7f]", "", base).strip()
++    return (base or "upload")[:255]
++
++
++def _aad(dispute_id: uuid.UUID, evidence_id: uuid.UUID) -> bytes:
++    return f"evidence:{dispute_id}:{evidence_id}".encode()
++
++
++async def add_evidence(
++    db: AsyncSession, dispute: Dispute, user: User, category: EvidenceCategory, filename: str, data: bytes
++) -> Evidence:
++    if dispute.status != DisputeStatus.OPEN:
++        raise EvidenceError("Evidence can only be added while the dispute is open", 409)
++    if not data:
++        raise EvidenceError("File is empty")
++    if len(data) > settings.EVIDENCE_MAX_FILE_BYTES:
++        raise EvidenceError(f"File exceeds {settings.EVIDENCE_MAX_FILE_BYTES} bytes", 413)
++    filename = clean_filename(filename)
++    content_type = sniff_content_type(data, filename)
++    if content_type is None:
++        raise EvidenceError("Unsupported file type. Allowed: PDF, PNG, JPEG, TIFF, TXT, CSV")
++
++    count = (await db.execute(select(func.count()).select_from(Evidence).where(Evidence.dispute_id == dispute.id))).scalar_one()
++    if count >= settings.EVIDENCE_MAX_FILES_PER_DISPUTE:
++        raise EvidenceError("Evidence file limit reached for this dispute", 409)
++
++    digest = hashlib.sha256(data).hexdigest()
++    evidence_id = uuid.uuid4()
++    env = get_crypto().encrypt(data, _aad(dispute.id, evidence_id))
++    storage_key = uuid.uuid4().hex
++    storage = get_storage()
++    await storage.put(storage_key, env.ciphertext)
++
++    evidence = Evidence(
++        id=evidence_id,
++        dispute_id=dispute.id,
++        uploaded_by=user.id,
++        category=category,
++        original_filename=filename,
++        content_type=content_type,
++        size_bytes=len(data),
++        sha256=digest,
++        storage_key=storage_key,
++        enc_key_id=env.key_id,
++        enc_wrapped_dek=env.wrapped_dek,
++        enc_nonce=env.nonce,
++    )
++    try:
++        async with db.begin_nested():
++            db.add(evidence)
++    except IntegrityError:
++        await storage.delete(storage_key)
++        raise EvidenceError("This file has already been uploaded to the dispute", 409) from None
++    return evidence
++
++
++async def read_evidence(evidence: Evidence) -> bytes:
++    ciphertext = await get_storage().get(evidence.storage_key)
++    env = Envelope(evidence.enc_key_id, evidence.enc_wrapped_dek, evidence.enc_nonce, ciphertext)
++    return get_crypto().decrypt(env, _aad(evidence.dispute_id, evidence.id))
+diff --git a/app/services/reason_codes.py b/app/services/reason_codes.py
+new file mode 100644
+index 0000000..db771ee
+--- /dev/null
++++ b/app/services/reason_codes.py
+@@ -0,0 +1,128 @@
++"""Reason-code rules engine: claim type + card network -> official network reason code.
++
++The tables below are plain data so compliance staff can review and update them
++without touching logic. NOTE: they reflect the public Visa (VCR) and Mastercard
++Chargeback Guide taxonomies as best known at time of writing. Networks revise
++these rulebooks regularly -- have them verified against the current network
++documentation before relying on them in production.
++"""
++
++from dataclasses import dataclass
++
++from app.models.enums import ClaimType, EvidenceCategory, Network
++
++
++@dataclass(frozen=True)
++class ReasonCode:
++    network: Network
++    code: str
++    title: str
++    category: str
++
++
++# Evidence categories that support a merchant defence for each claim type. At least
++# one is required for submission; Visa 10.4 additionally gets Compelling Evidence 3.0.
++_E = EvidenceCategory
++REQUIRED_EVIDENCE: dict[ClaimType, tuple[frozenset[EvidenceCategory], str]] = {
++    ClaimType.UNAUTHORIZED_CARD_ABSENT: (
++        frozenset({_E.AUTHORIZATION_RECORD, _E.PRIOR_TRANSACTION_HISTORY, _E.DIGITAL_ACCESS_LOG, _E.SHIPPING_PROOF}),
++        "proof the cardholder authorised or benefited (AVS/CVV/3DS result, delivery, usage log, or prior undisputed transactions)",
++    ),
++    ClaimType.UNAUTHORIZED_CARD_PRESENT: (
++        frozenset({_E.RECEIPT, _E.AUTHORIZATION_RECORD}),
++        "signed receipt or chip/PIN authorisation record",
++    ),
++    ClaimType.COUNTERFEIT_EMV_LIABILITY_SHIFT: (
++        frozenset({_E.AUTHORIZATION_RECORD, _E.RECEIPT}),
++        "proof the transaction was EMV chip-read, or that the issuer/cardholder bears liability",
++    ),
++    ClaimType.CARDHOLDER_NOT_RECOGNIZED: (
++        frozenset({_E.RECEIPT, _E.INVOICE, _E.CUSTOMER_COMMUNICATION, _E.AUTHORIZATION_RECORD}),
++        "receipt/invoice or communication that shows the cardholder made the purchase",
++    ),
++    ClaimType.GOODS_NOT_RECEIVED: (
++        frozenset({_E.SHIPPING_PROOF, _E.DELIVERY_SIGNATURE, _E.DIGITAL_ACCESS_LOG}),
++        "proof of delivery or digital fulfilment",
++    ),
++    ClaimType.NOT_AS_DESCRIBED_OR_DEFECTIVE: (
++        frozenset({_E.TERMS_AND_POLICIES, _E.CUSTOMER_COMMUNICATION, _E.INVOICE}),
++        "product description, return policy, or correspondence showing the item matched what was sold",
++    ),
++    ClaimType.CANCELLED_RECURRING: (
++        frozenset({_E.TERMS_AND_POLICIES, _E.DIGITAL_ACCESS_LOG, _E.CUSTOMER_COMMUNICATION}),
++        "cancellation policy, proof no cancellation was received, or usage after the claimed cancellation date",
++    ),
++    ClaimType.CREDIT_NOT_PROCESSED: (
++        frozenset({_E.REFUND_RECORD, _E.TERMS_AND_POLICIES}),
++        "refund record, or the refund/return policy that was disclosed",
++    ),
++    ClaimType.DUPLICATE_PROCESSING: (
++        frozenset({_E.RECEIPT, _E.INVOICE}),
++        "receipts showing the two transactions were for separate purchases",
++    ),
++    ClaimType.INCORRECT_AMOUNT: (
++        frozenset({_E.RECEIPT, _E.INVOICE}),
++        "receipt or invoice showing the charged amount",
++    ),
++    ClaimType.LATE_PRESENTMENT: (
++        frozenset({_E.AUTHORIZATION_RECORD, _E.RECEIPT}),
++        "authorisation and transaction dates showing presentment was timely",
++    ),
++    ClaimType.NO_AUTHORIZATION: (
++        frozenset({_E.AUTHORIZATION_RECORD}),
++        "authorisation log showing an approval code for this transaction",
++    ),
++}
++
++# (claim_type) -> (Visa code, Mastercard code)
++_VISA: dict[ClaimType, tuple[str, str, str]] = {
++    ClaimType.UNAUTHORIZED_CARD_ABSENT: ("10.4", "Other Fraud - Card-Absent Environment", "Fraud"),
++    ClaimType.UNAUTHORIZED_CARD_PRESENT: ("10.3", "Other Fraud - Card-Present Environment", "Fraud"),
++    ClaimType.COUNTERFEIT_EMV_LIABILITY_SHIFT: ("10.1", "EMV Liability Shift Counterfeit Fraud", "Fraud"),
++    ClaimType.CARDHOLDER_NOT_RECOGNIZED: ("10.4", "Other Fraud - Card-Absent Environment", "Fraud"),
++    ClaimType.GOODS_NOT_RECEIVED: ("13.1", "Merchandise/Services Not Received", "Consumer Disputes"),
++    ClaimType.NOT_AS_DESCRIBED_OR_DEFECTIVE: ("13.3", "Not as Described or Defective Merchandise/Services", "Consumer Disputes"),
++    ClaimType.CANCELLED_RECURRING: ("13.2", "Cancelled Recurring Transaction", "Consumer Disputes"),
++    ClaimType.CREDIT_NOT_PROCESSED: ("13.6", "Credit Not Processed", "Consumer Disputes"),
++    ClaimType.DUPLICATE_PROCESSING: ("12.6.1", "Duplicate Processing", "Processing Errors"),
++    ClaimType.INCORRECT_AMOUNT: ("12.5", "Incorrect Amount", "Processing Errors"),
++    ClaimType.LATE_PRESENTMENT: ("12.1", "Late Presentment", "Processing Errors"),
++    ClaimType.NO_AUTHORIZATION: ("11.3", "No Authorization", "Authorization"),
++}
++
++_MASTERCARD: dict[ClaimType, tuple[str, str, str]] = {
++    ClaimType.UNAUTHORIZED_CARD_ABSENT: ("4837", "No Cardholder Authorization", "Fraud"),
++    ClaimType.UNAUTHORIZED_CARD_PRESENT: ("4837", "No Cardholder Authorization", "Fraud"),
++    ClaimType.COUNTERFEIT_EMV_LIABILITY_SHIFT: ("4870", "Chip Liability Shift", "Fraud"),
++    ClaimType.CARDHOLDER_NOT_RECOGNIZED: ("4863", "Cardholder Does Not Recognize - Potential Fraud", "Fraud"),
++    ClaimType.GOODS_NOT_RECEIVED: ("4855", "Goods or Services Not Provided", "Cardholder Disputes"),
++    ClaimType.NOT_AS_DESCRIBED_OR_DEFECTIVE: ("4853", "Cardholder Dispute", "Cardholder Disputes"),
++    ClaimType.CANCELLED_RECURRING: ("4841", "Canceled Recurring or Digital Goods Transactions", "Cardholder Disputes"),
++    ClaimType.CREDIT_NOT_PROCESSED: ("4860", "Credit Not Processed", "Cardholder Disputes"),
++    ClaimType.DUPLICATE_PROCESSING: ("4834", "Point-of-Interaction Error", "Point-of-Interaction Errors"),
++    ClaimType.INCORRECT_AMOUNT: ("4831", "Transaction Amount Differs", "Point-of-Interaction Errors"),
++    ClaimType.LATE_PRESENTMENT: ("4842", "Late Presentment", "Point-of-Interaction Errors"),
++    ClaimType.NO_AUTHORIZATION: ("4808", "Authorization-Related Chargeback", "Authorization"),
++}
++
++_TABLES = {Network.VISA: _VISA, Network.MASTERCARD: _MASTERCARD}
++
++
++def resolve_reason_code(network: Network, claim_type: ClaimType) -> ReasonCode:
++    code, title, category = _TABLES[network][claim_type]
++    return ReasonCode(network, code, title, category)
++
++
++def list_reason_codes(network: Network | None = None) -> list[ReasonCode]:
++    seen: dict[tuple[Network, str], ReasonCode] = {}
++    for net in _TABLES:
++        if network and net != network:
++            continue
++        for claim in ClaimType:
++            rc = resolve_reason_code(net, claim)
++            seen.setdefault((net, rc.code), rc)
++    return sorted(seen.values(), key=lambda r: (r.network.value, r.code))
++
++
++def required_evidence(claim_type: ClaimType) -> tuple[frozenset[EvidenceCategory], str]:
++    return REQUIRED_EVIDENCE[claim_type]
+diff --git a/app/services/state_machine.py b/app/services/state_machine.py
+new file mode 100644
+index 0000000..ea77b8d
+--- /dev/null
++++ b/app/services/state_machine.py
+@@ -0,0 +1,52 @@
++"""Dispute lifecycle: Open -> Under Review -> Won | Lost (and Open -> Lost on accepted liability).
++
++Won and Lost are terminal. Every transition is recorded as an append-only DisputeEvent.
++"""
++
++from datetime import UTC, datetime
++
++from app.models.enums import DisputeStatus as S
++from app.models.enums import Role
++from app.models.models import Dispute, DisputeEvent, User
++
++# (from, to) -> roles allowed to perform it
++TRANSITIONS: dict[tuple[S, S], frozenset[Role]] = {
++    (S.OPEN, S.UNDER_REVIEW): frozenset({Role.MERCHANT, Role.ADMIN}),  # submit evidence
++    (S.OPEN, S.LOST): frozenset({Role.MERCHANT, Role.ADMIN}),  # accept liability
++    (S.UNDER_REVIEW, S.WON): frozenset({Role.ADMIN}),  # network decision
++    (S.UNDER_REVIEW, S.LOST): frozenset({Role.ADMIN}),  # network decision
++}
++
++TERMINAL = frozenset({S.WON, S.LOST})
++
++
++class TransitionError(Exception):
++    pass
++
++
++class InvalidTransition(TransitionError):
++    pass
++
++
++class TransitionForbidden(TransitionError):
++    pass
++
++
++def apply_transition(dispute: Dispute, to: S, actor: User, note: str | None = None) -> DisputeEvent:
++    """Mutates the dispute and returns the event to persist. Caller must hold a row lock."""
++    allowed_roles = TRANSITIONS.get((dispute.status, to))
++    if allowed_roles is None:
++        raise InvalidTransition(f"Cannot move a dispute from '{dispute.status.value}' to '{to.value}'")
++    if actor.role not in allowed_roles:
++        raise TransitionForbidden("You are not permitted to perform this transition")
++    event = DisputeEvent(
++        dispute_id=dispute.id,
++        from_status=dispute.status,
++        to_status=to,
++        actor_id=actor.id,
++        note=note,
++    )
++    dispute.status = to
++    if to in TERMINAL:
++        dispute.resolved_at = datetime.now(UTC)
++    return event
+diff --git a/app/services/storage.py b/app/services/storage.py
+new file mode 100644
+index 0000000..0200bbe
+--- /dev/null
++++ b/app/services/storage.py
+@@ -0,0 +1,101 @@
++"""Blob storage for (already encrypted) evidence files."""
++
++import asyncio
++import os
++import re
++import tempfile
++from functools import lru_cache
++from pathlib import Path
++from typing import Protocol
++
++from app.core.config import settings
++
++_KEY_RE = re.compile(r"^[0-9a-f]{32}$")  # opaque ids only: blocks path traversal by construction
++
++
++class StorageError(Exception):
++    pass
++
++
++class EvidenceStorage(Protocol):
++    async def put(self, key: str, data: bytes) -> None: ...
++
++    async def get(self, key: str) -> bytes: ...
++
++    async def delete(self, key: str) -> None: ...
++
++
++def _check_key(key: str) -> None:
++    if not _KEY_RE.match(key):
++        raise StorageError("Invalid storage key")
++
++
++class LocalStorage:
++    def __init__(self, root: str) -> None:
++        self.root = Path(root).resolve()
++
++    def _path(self, key: str) -> Path:
++        _check_key(key)
++        return self.root / key[:2] / key
++
++    def _put(self, key: str, data: bytes) -> None:
++        path = self._path(key)
++        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
++        fd, tmp = tempfile.mkstemp(dir=path.parent)
++        try:
++            with os.fdopen(fd, "wb") as f:
++                f.write(data)
++            os.chmod(tmp, 0o600)
++            os.replace(tmp, path)  # atomic
++        except BaseException:
++            Path(tmp).unlink(missing_ok=True)
++            raise
++
++    async def put(self, key: str, data: bytes) -> None:
++        await asyncio.to_thread(self._put, key, data)
++
++    async def get(self, key: str) -> bytes:
++        try:
++            return await asyncio.to_thread(self._path(key).read_bytes)
++        except FileNotFoundError:
++            raise StorageError("Stored object not found") from None
++
++    async def delete(self, key: str) -> None:
++        await asyncio.to_thread(self._path(key).unlink, True)
++
++
++class S3Storage:
++    def __init__(self, bucket: str, prefix: str, endpoint_url: str | None) -> None:
++        import boto3
++
++        self.bucket = bucket
++        self.prefix = prefix
++        self.client = boto3.client("s3", endpoint_url=endpoint_url)
++
++    def _k(self, key: str) -> str:
++        _check_key(key)
++        return f"{self.prefix}{key}"
++
++    async def put(self, key: str, data: bytes) -> None:
++        await asyncio.to_thread(
++            self.client.put_object, Bucket=self.bucket, Key=self._k(key), Body=data, ServerSideEncryption="AES256"
++        )
++
++    async def get(self, key: str) -> bytes:
++        def _get() -> bytes:
++            try:
++                return self.client.get_object(Bucket=self.bucket, Key=self._k(key))["Body"].read()
++            except self.client.exceptions.NoSuchKey:
++                raise StorageError("Stored object not found") from None
++
++        return await asyncio.to_thread(_get)
++
++    async def delete(self, key: str) -> None:
++        await asyncio.to_thread(self.client.delete_object, Bucket=self.bucket, Key=self._k(key))
++
++
++@lru_cache
++def get_storage() -> EvidenceStorage:
++    if settings.EVIDENCE_STORAGE_BACKEND == "s3":
++        return S3Storage(settings.EVIDENCE_S3_BUCKET, settings.EVIDENCE_S3_PREFIX, settings.EVIDENCE_S3_ENDPOINT_URL)
++    return LocalStorage(settings.EVIDENCE_LOCAL_DIR)
+diff --git a/app/services/tokenizer.py b/app/services/tokenizer.py
+new file mode 100644
+index 0000000..1c77b6c
+--- /dev/null
++++ b/app/services/tokenizer.py
+@@ -0,0 +1,140 @@
++"""Isolated tokenizer engine.
++
++This is the ONLY module that handles raw PANs. It validates (Luhn, length, brand,
++expiry), encrypts the PAN + expiry inside an AES-256-GCM envelope, and returns a
++token. CVV/CVC is never accepted or stored (PCI DSS 3.3: no sensitive
++authentication data after authorisation).
++"""
++
++import json
++import re
++import secrets
++import uuid
++from dataclasses import dataclass, field
++from datetime import UTC, datetime
++
++from sqlalchemy import select
++from sqlalchemy.exc import IntegrityError
++from sqlalchemy.ext.asyncio import AsyncSession
++
++from app.core.crypto import Envelope, fingerprint, get_crypto, get_fingerprint_key
++from app.models.enums import Network
++from app.models.models import Card, User
++
++
++class TokenizationError(ValueError):
++    """Validation failure. Messages must never echo the PAN."""
++
++
++@dataclass(frozen=True)
++class CardData:
++    pan: str = field(repr=False)  # keep the PAN out of logs, tracebacks and assertion output
++    exp_month: int
++    exp_year: int
++
++
++def normalize_pan(raw: str) -> str:
++    pan = re.sub(r"[ -]", "", raw)
++    # ASCII only: str.isdigit() also accepts superscripts and non-Latin digits, which would
++    # crash int() and let one card be tokenised twice under different fingerprints.
++    if not re.fullmatch(r"[0-9]+", pan):
++        raise TokenizationError("PAN must contain only digits, spaces or dashes")
++    return pan
++
++
++def luhn_valid(pan: str) -> bool:
++    total = 0
++    for i, ch in enumerate(reversed(pan)):
++        d = int(ch)
++        if i % 2 == 1:
++            d *= 2
++            if d > 9:
++                d -= 9
++        total += d
++    return total % 10 == 0
++
++
++def detect_brand(pan: str) -> Network | None:
++    n = len(pan)
++    if pan[0] == "4" and n in (13, 16, 19):
++        return Network.VISA
++    if n == 16:
++        p2, p4 = int(pan[:2]), int(pan[:4])
++        if 51 <= p2 <= 55 or 2221 <= p4 <= 2720:
++            return Network.MASTERCARD
++    return None
++
++
++def _aad(card_id) -> bytes:
++    return f"card:{card_id}".encode()
++
++
++async def tokenize(db: AsyncSession, owner: User, raw_pan: str, exp_month: int, exp_year: int) -> tuple[Card, bool]:
++    """Returns (card, created). Re-submitting the same PAN returns the existing token."""
++    pan = normalize_pan(raw_pan)
++    if not 13 <= len(pan) <= 19 or not luhn_valid(pan):
++        raise TokenizationError("Invalid card number")
++    brand = detect_brand(pan)
++    if brand is None:
++        raise TokenizationError("Unsupported card brand (only Visa and Mastercard are supported)")
++    if not 1 <= exp_month <= 12:
++        raise TokenizationError("Invalid expiry month")
++    now = datetime.now(UTC)
++    if (exp_year, exp_month) < (now.year, now.month):
++        raise TokenizationError("Card is expired")
++
++    fp = fingerprint(pan, get_fingerprint_key())
++    existing = (
++        await db.execute(select(Card).where(Card.owner_id == owner.id, Card.fingerprint == fp))
++    ).scalar_one_or_none()
++    if existing:
++        _refresh_expiry(existing, pan, exp_month, exp_year)
++        return existing, False
++
++    card = Card(
++        id=uuid.uuid4(),  # assigned up front: it is bound into the ciphertext as AAD
++        owner_id=owner.id,
++        token="tok_" + secrets.token_urlsafe(24),
++        fingerprint=fp,
++        brand=brand.value,
++        last4=pan[-4:],
++    )
++    payload = json.dumps({"pan": pan, "exp_month": exp_month, "exp_year": exp_year}).encode()
++    env = get_crypto().encrypt(payload, _aad(card.id))
++    card.enc_key_id, card.enc_wrapped_dek = env.key_id, env.wrapped_dek
++    card.enc_nonce, card.enc_ciphertext = env.nonce, env.ciphertext
++
++    try:
++        async with db.begin_nested():
++            db.add(card)
++    except IntegrityError:
++        # Concurrent request tokenised the same PAN first.
++        existing = (
++            await db.execute(select(Card).where(Card.owner_id == owner.id, Card.fingerprint == fp))
++        ).scalar_one()
++        return existing, False
++    return card, True
++
++
++def _refresh_expiry(card: Card, pan: str, exp_month: int, exp_year: int) -> None:
++    """Same PAN re-submitted with a different (valid) expiry, e.g. a reissued card: keep the token, update the expiry."""
++    if (detokenize(card).exp_month, detokenize(card).exp_year) == (exp_month, exp_year):
++        return
++    payload = json.dumps({"pan": pan, "exp_month": exp_month, "exp_year": exp_year}).encode()
++    env = get_crypto().encrypt(payload, _aad(card.id))
++    card.enc_key_id, card.enc_wrapped_dek = env.key_id, env.wrapped_dek
++    card.enc_nonce, card.enc_ciphertext = env.nonce, env.ciphertext
++
++
++def detokenize(card: Card) -> CardData:
++    """Service-level only. Deliberately NOT exposed over the HTTP API."""
++    env = Envelope(card.enc_key_id, card.enc_wrapped_dek, card.enc_nonce, card.enc_ciphertext)
++    data = json.loads(get_crypto().decrypt(env, _aad(card.id)))
++    return CardData(**data)
++
++
++async def get_card_by_token(db: AsyncSession, owner: User, token: str) -> Card | None:
++    q = select(Card).where(Card.token == token)
++    if owner.role.value != "admin":
++        q = q.where(Card.owner_id == owner.id)
++    return (await db.execute(q)).scalar_one_or_none()
+diff --git a/docker-compose.yaml b/docker-compose.yaml
+index 95fdbed..b5d780f 100644
+--- a/docker-compose.yaml
++++ b/docker-compose.yaml
+@@ -5,13 +5,20 @@ services:
+       - "8000:8000"
+     environment:
+       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@db:5432/${POSTGRES_DB:-app}
+-      BACKEND_CORS_ORIGINS: "*"
++      BACKEND_CORS_ORIGINS: "http://localhost:3000"
++      EVIDENCE_LOCAL_DIR: /data/evidence
++      # Required: generate with `python -m app.cli generate-keys` and put them in .env
++      SECRET_KEY: ${SECRET_KEY:?run 'python -m app.cli generate-keys' and add the output to .env}
++      ENCRYPTION_KEYS: ${ENCRYPTION_KEYS:?missing ENCRYPTION_KEYS}
++      ENCRYPTION_ACTIVE_KEY_ID: ${ENCRYPTION_ACTIVE_KEY_ID:?missing ENCRYPTION_ACTIVE_KEY_ID}
++      FINGERPRINT_KEY: ${FINGERPRINT_KEY:?missing FINGERPRINT_KEY}
+     depends_on:
+       db:
+         condition: service_healthy
+     volumes:
+       - .:/code
+-    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
++      - evidence_data:/data/evidence
++    command: sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload"
+ 
+   db:
+     image: postgres:16-alpine
+@@ -30,4 +37,5 @@ services:
+       retries: 5
+ 
+ volumes:
+-  postgres_data:
+\ No newline at end of file
++  postgres_data:
++  evidence_data:
+diff --git a/pyproject.toml b/pyproject.toml
+index 55a3b4e..d5ff2d3 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -1,16 +1,17 @@
+ [project]
+ name = "app"
+ version = "0.1.0"
+-description = ""
++description = "Compliance-first chargeback/dispute management API"
+ requires-python = ">=3.11"
+ dependencies = [
+     "fastapi",
+     "uvicorn[standard]",
+     "sqlalchemy[asyncio]",
+     "alembic",
++    "pydantic[email]",
+     "pydantic-settings",
+     "asyncpg",
+-    "passlib[bcrypt]",
++    "bcrypt>=4.1",
+     "python-jose[cryptography]",
+     "cryptography",
+     "boto3",
+@@ -22,6 +23,8 @@ test = [
+     "pytest",
+     "pytest-asyncio",
+     "httpx",
++    "aiosqlite",
++    "moto[s3]",
+ ]
+ 
+ [build-system]
+@@ -32,4 +35,7 @@ build-backend = "hatchling.build"
+ packages = ["app"]
+ 
+ [tool.pytest.ini_options]
+-asyncio_mode = "auto"
+\ No newline at end of file
++asyncio_mode = "auto"
++asyncio_default_fixture_loop_scope = "session"
++asyncio_default_test_loop_scope = "session"
++testpaths = ["tests"]
+diff --git a/tests/__init__.py b/tests/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/tests/conftest.py b/tests/conftest.py
+new file mode 100644
+index 0000000..b27f33c
+--- /dev/null
++++ b/tests/conftest.py
+@@ -0,0 +1,113 @@
++import base64
++import os
++import shutil
++import tempfile
++import uuid
++
++# --- environment must be set BEFORE importing anything from `app` --------------------
++_tmp = tempfile.mkdtemp(prefix="guardcard-test-")
++os.environ.update(
++    ENVIRONMENT="test",
++    DATABASE_URL=os.environ.get("TEST_DATABASE_URL", f"sqlite+aiosqlite:///{_tmp}/test.db"),
++    SECRET_KEY="test-secret-key-test-secret-key-test-secret",
++    ENCRYPTION_KEYS="v1:" + base64.b64encode(b"\x01" * 32).decode(),
++    ENCRYPTION_ACTIVE_KEY_ID="v1",
++    FINGERPRINT_KEY=base64.b64encode(b"\x02" * 32).decode(),
++    EVIDENCE_LOCAL_DIR=f"{_tmp}/evidence",
++    EVIDENCE_MAX_FILE_BYTES="100000",
++    BACKEND_CORS_ORIGINS="http://localhost",
++)
++
++import httpx  # noqa: E402
++import pytest  # noqa: E402
++import pytest_asyncio  # noqa: E402
++
++from app.core.security import create_access_token, hash_password  # noqa: E402
++from app.db.base import Base  # noqa: E402
++from app.db.session import AsyncSessionLocal, engine  # noqa: E402
++from app.main import app  # noqa: E402
++from app.models.enums import Role  # noqa: E402
++from app.models.models import User  # noqa: E402
++
++PASSWORD = "correct horse battery staple"
++VISA_PAN = "4111 1111 1111 1111"
++MC_PAN = "5555555555554444"
++PDF = b"%PDF-1.4\n%fake receipt\n"
++
++
++@pytest_asyncio.fixture(autouse=True)
++async def _db():
++    shutil.rmtree(os.environ["EVIDENCE_LOCAL_DIR"], ignore_errors=True)
++    async with engine.begin() as conn:
++        await conn.run_sync(Base.metadata.drop_all)
++        await conn.run_sync(Base.metadata.create_all)
++    yield
++
++
++@pytest_asyncio.fixture
++async def client():
++    transport = httpx.ASGITransport(app=app)
++    async with httpx.AsyncClient(transport=transport, base_url="http://test/api/v1") as c:
++        yield c
++
++
++async def make_user(email: str, role: Role = Role.MERCHANT) -> tuple[User, dict]:
++    async with AsyncSessionLocal() as db:
++        user = User(id=uuid.uuid4(), email=email, hashed_password=hash_password(PASSWORD), role=role)
++        db.add(user)
++        await db.commit()
++        await db.refresh(user)
++    token = create_access_token(str(user.id), role.value)
++    return user, {"Authorization": f"Bearer {token}"}
++
++
++@pytest_asyncio.fixture
++async def merchant():
++    return await make_user("merchant@example.com")
++
++
++@pytest_asyncio.fixture
++async def merchant_h(merchant):
++    return merchant[1]
++
++
++@pytest_asyncio.fixture
++async def other_h():
++    return (await make_user("other@example.com"))[1]
++
++
++@pytest_asyncio.fixture
++async def admin_h():
++    return (await make_user("admin@example.com", Role.ADMIN))[1]
++
++
++async def tokenize(client, headers, pan=VISA_PAN, month=12, year=2099) -> str:
++    r = await client.post("/cards/tokenize", json={"pan": pan, "exp_month": month, "exp_year": year}, headers=headers)
++    assert r.status_code in (200, 201), r.text
++    return r.json()["token"]
++
++
++def dispute_body(token: str, **over) -> dict:
++    body = {
++        "card_token": token,
++        "transaction_id": "txn_1001",
++        "transaction_date": "2026-06-01",
++        "amount_minor": 12500,
++        "currency": "usd",
++        "claim_type": "goods_not_received",
++        "description": "Customer says the parcel never arrived",
++    }
++    body.update(over)
++    return body
++
++
++async def open_dispute(client, headers, pan=VISA_PAN, **over) -> dict:
++    token = await tokenize(client, headers, pan)
++    r = await client.post("/disputes", json=dispute_body(token, **over), headers=headers)
++    assert r.status_code == 201, r.text
++    return r.json()
++
++
++@pytest.fixture
++def pdf() -> bytes:
++    return PDF
+diff --git a/tests/test_api.py b/tests/test_api.py
+new file mode 100644
+index 0000000..51a95cb
+--- /dev/null
++++ b/tests/test_api.py
+@@ -0,0 +1,448 @@
++import base64
++import glob
++import json
++import os
++
++import pytest
++from sqlalchemy import text
++
++from app.core.config import settings
++from app.db.session import AsyncSessionLocal
++from tests.conftest import MC_PAN, PASSWORD, PDF, VISA_PAN, dispute_body, open_dispute, tokenize
++
++
++async def upload(client, h, dispute_id, category="receipt", name="receipt.pdf", data=PDF):
++    return await client.post(
++        f"/disputes/{dispute_id}/evidence", headers=h,
++        data={"category": category}, files={"file": (name, data, "application/pdf")},
++    )
++
++
++# --- auth ---------------------------------------------------------------------------
++async def test_register_login_me(client):
++    r = await client.post("/auth/register", json={"email": "New@Example.com", "password": PASSWORD})
++    assert r.status_code == 201 and r.json()["role"] == "merchant" and r.json()["email"] == "new@example.com"
++    assert "password" not in r.text and "hashed" not in r.text
++
++    r = await client.post("/auth/login", data={"username": "new@example.com", "password": PASSWORD})
++    assert r.status_code == 200
++    h = {"Authorization": f"Bearer {r.json()['access_token']}"}
++    assert (await client.get("/auth/me", headers=h)).json()["email"] == "new@example.com"
++
++
++async def test_register_rejects_duplicates_weak_passwords_and_admin_role(client):
++    body = {"email": "a@example.com", "password": PASSWORD}
++    assert (await client.post("/auth/register", json=body)).status_code == 201
++    assert (await client.post("/auth/register", json=body)).status_code == 409
++    assert (await client.post("/auth/register", json={"email": "b@example.com", "password": "short"})).status_code == 422
++    # privilege escalation via mass assignment is rejected outright
++    r = await client.post("/auth/register", json={**body, "email": "c@example.com", "role": "admin"})
++    assert r.status_code == 422
++
++
++async def test_login_failures_are_uniform_and_audited(client):
++    await client.post("/auth/register", json={"email": "a@example.com", "password": PASSWORD})
++    bad_pw = await client.post("/auth/login", data={"username": "a@example.com", "password": "wrong-password!"})
++    no_user = await client.post("/auth/login", data={"username": "ghost@example.com", "password": "wrong-password!"})
++    assert bad_pw.status_code == no_user.status_code == 401
++    assert bad_pw.json() == no_user.json()
++    async with AsyncSessionLocal() as db:
++        n = (await db.execute(text("select count(*) from audit_logs where action='auth.login_failed'"))).scalar_one()
++    assert n == 2  # persisted even though the request errored
++
++
++async def test_endpoints_require_authentication(client):
++    for method, path in [("get", "/disputes"), ("get", "/cards"), ("get", "/auth/me"), ("get", "/reason-codes")]:
++        assert (await getattr(client, method)(path)).status_code == 401
++    assert (await client.get("/disputes", headers={"Authorization": "Bearer garbage"})).status_code == 401
++    assert (await client.get("/health")).status_code == 200
++
++
++async def test_deactivated_user_token_stops_working(client, merchant):
++    user, h = merchant
++    assert (await client.get("/auth/me", headers=h)).status_code == 200
++    async with AsyncSessionLocal() as db:
++        await db.execute(text("update users set is_active = false"))
++        await db.commit()
++    assert (await client.get("/auth/me", headers=h)).status_code == 401
++
++
++# --- tokenization / PCI properties -----------------------------------------------------
++async def test_tokenize_returns_token_without_pan(client, merchant_h):
++    r = await client.post("/cards/tokenize", json={"pan": VISA_PAN, "exp_month": 12, "exp_year": 2099}, headers=merchant_h)
++    assert r.status_code == 201
++    body = r.json()
++    assert body["token"].startswith("tok_") and body["brand"] == "visa" and body["last4"] == "1111"
++    assert "4111111111111111" not in r.text and "pan" not in body
++
++
++async def test_tokenize_is_idempotent_per_owner(client, merchant_h, other_h):
++    t1 = await tokenize(client, merchant_h)
++    r = await client.post("/cards/tokenize", json={"pan": "4111-1111-1111-1111", "exp_month": 1, "exp_year": 2099}, headers=merchant_h)
++    assert r.status_code == 200 and r.json()["token"] == t1
++    assert await tokenize(client, other_h) != t1  # tokens are not shared across merchants
++
++
++async def test_no_plaintext_pan_anywhere_at_rest(client, merchant_h):
++    await tokenize(client, merchant_h)
++    await tokenize(client, merchant_h, MC_PAN)
++    async with AsyncSessionLocal() as db:
++        rows = (await db.execute(text("select * from cards"))).mappings().all()
++    assert len(rows) == 2
++    for pan in ("4111111111111111", MC_PAN):
++        needle = pan.encode()
++        for row in rows:
++            for v in row.values():
++                blob = v if isinstance(v, bytes) else str(v).encode()
++                assert needle not in blob and base64.b64encode(needle) not in blob
++    assert all(r["last4"] in ("1111", "4444") for r in rows)
++
++
++@pytest.mark.parametrize(
++    "payload",
++    [
++        {"pan": "4111111111111112", "exp_month": 12, "exp_year": 2099},  # bad Luhn
++        {"pan": "378282246310005", "exp_month": 12, "exp_year": 2099},  # Amex unsupported
++        {"pan": VISA_PAN, "exp_month": 13, "exp_year": 2099},
++        {"pan": VISA_PAN, "exp_month": 1, "exp_year": 2020},  # expired
++        {"pan": "not-a-card-number", "exp_month": 1, "exp_year": 2099},
++    ],
++)
++async def test_tokenize_rejects_invalid_cards(client, merchant_h, payload):
++    r = await client.post("/cards/tokenize", json=payload, headers=merchant_h)
++    assert r.status_code == 422
++
++
++async def test_cvv_is_refused_and_validation_errors_never_echo_input(client, merchant_h):
++    r = await client.post(
++        "/cards/tokenize", headers=merchant_h,
++        json={"pan": VISA_PAN, "exp_month": 12, "exp_year": 2099, "cvv": "123"},
++    )
++    assert r.status_code == 422
++    assert "123" not in r.text and "4111" not in r.text
++    assert "cvv" in json.dumps(r.json()["detail"][0]["loc"])
++
++    r = await client.post("/cards/tokenize", headers=merchant_h, json={"pan": "4111111111111111", "exp_month": "x", "exp_year": 2099})
++    assert r.status_code == 422 and "4111111111111111" not in r.text and "input" not in r.text
++
++
++async def test_cards_are_isolated_between_merchants(client, merchant_h, other_h):
++    token = await tokenize(client, merchant_h)
++    assert (await client.get(f"/cards/{token}", headers=merchant_h)).status_code == 200
++    assert (await client.get(f"/cards/{token}", headers=other_h)).status_code == 404
++    assert (await client.get("/cards", headers=other_h)).json() == []
++    r = await client.post("/disputes", json=dispute_body(token), headers=other_h)
++    assert r.status_code == 404
++
++
++async def test_responses_carry_security_headers(client):
++    r = await client.get("/health")
++    assert r.headers["cache-control"] == "no-store" and r.headers["x-content-type-options"] == "nosniff"
++
++
++# --- disputes ------------------------------------------------------------------------
++async def test_create_dispute_maps_reason_code_by_network(client, merchant_h):
++    v = await open_dispute(client, merchant_h, VISA_PAN, claim_type="unauthorized_card_absent", transaction_id="t1")
++    m = await open_dispute(client, merchant_h, MC_PAN, claim_type="unauthorized_card_absent", transaction_id="t2")
++    assert (v["network"], v["reason_code"]) == ("visa", "10.4")
++    assert (m["network"], m["reason_code"]) == ("mastercard", "4837")
++    assert v["status"] == "open" and v["currency"] == "USD" and v["card_last4"] == "1111"
++    assert [e["to_status"] for e in v["events"]] == ["open"]
++
++
++async def test_duplicate_dispute_for_transaction_conflicts(client, merchant_h):
++    token = await tokenize(client, merchant_h)
++    assert (await client.post("/disputes", json=dispute_body(token), headers=merchant_h)).status_code == 201
++    assert (await client.post("/disputes", json=dispute_body(token), headers=merchant_h)).status_code == 409
++
++
++@pytest.mark.parametrize(
++    "over",
++    [{"amount_minor": 0}, {"amount_minor": -5}, {"currency": "usdx"}, {"claim_type": "nope"},
++     {"transaction_date": "2999-01-01"}, {"unexpected": 1}],
++)
++async def test_create_dispute_validation(client, merchant_h, over):
++    token = await tokenize(client, merchant_h)
++    r = await client.post("/disputes", json=dispute_body(token, **over), headers=merchant_h)
++    assert r.status_code == 422
++
++
++async def test_dispute_isolation_between_merchants(client, merchant_h, other_h, admin_h):
++    d = await open_dispute(client, merchant_h)
++    for call in (
++        client.get(f"/disputes/{d['id']}", headers=other_h),
++        client.get(f"/disputes/{d['id']}/validation", headers=other_h),
++        client.post(f"/disputes/{d['id']}/accept", json={}, headers=other_h),
++        upload(client, other_h, d["id"]),
++    ):
++        assert (await call).status_code == 404
++    assert (await client.get("/disputes", headers=other_h)).json()["total"] == 0
++    assert (await client.get("/disputes", headers=admin_h)).json()["total"] == 1
++    assert (await client.get(f"/disputes/{d['id']}", headers=admin_h)).status_code == 200
++
++
++async def test_listing_filters_and_paginates(client, merchant_h):
++    for i in range(3):
++        await open_dispute(client, merchant_h, transaction_id=f"t{i}")
++    page = (await client.get("/disputes?limit=2", headers=merchant_h)).json()
++    assert page["total"] == 3 and len(page["items"]) == 2
++    assert (await client.get("/disputes?status=won", headers=merchant_h)).json()["total"] == 0
++    assert (await client.get("/disputes?limit=1000", headers=merchant_h)).status_code == 422
++
++
++async def test_full_lifecycle_open_review_won(client, merchant_h, admin_h):
++    d = await open_dispute(client, merchant_h)
++    did = d["id"]
++
++    # cannot submit without evidence; response explains what's missing
++    r = await client.post(f"/disputes/{did}/submit", json={}, headers=merchant_h)
++    assert r.status_code == 422
++    detail = r.json()["detail"]
++    assert detail["validation"]["ready"] is False and "shipping_proof" in detail["validation"]["documentary"]["detail"]
++
++    assert (await upload(client, merchant_h, did, "shipping_proof", "tracking.pdf")).status_code == 201
++    assert (await client.get(f"/disputes/{did}/validation", headers=merchant_h)).json()["ready"] is True
++
++    r = await client.post(f"/disputes/{did}/submit", json={"note": "see tracking"}, headers=merchant_h)
++    assert r.status_code == 200 and r.json()["status"] == "under_review"
++
++    # merchants cannot pick the outcome; admins can; terminal afterwards
++    assert (await client.post(f"/disputes/{did}/resolve", json={"outcome": "won"}, headers=merchant_h)).status_code == 403
++    assert (await client.post(f"/disputes/{did}/resolve", json={"outcome": "open"}, headers=admin_h)).status_code == 422
++    r = await client.post(f"/disputes/{did}/resolve", json={"outcome": "won", "note": "issuer accepted"}, headers=admin_h)
++    assert r.status_code == 200 and r.json()["status"] == "won" and r.json()["resolved_at"]
++    assert [e["to_status"] for e in r.json()["events"]] == ["open", "under_review", "won"]
++
++    assert (await client.post(f"/disputes/{did}/resolve", json={"outcome": "lost"}, headers=admin_h)).status_code == 409
++    assert (await client.post(f"/disputes/{did}/accept", json={}, headers=merchant_h)).status_code == 409
++    assert (await client.post(f"/disputes/{did}/submit", json={}, headers=merchant_h)).status_code == 409
++
++
++async def test_resolve_requires_under_review(client, merchant_h, admin_h):
++    d = await open_dispute(client, merchant_h)
++    r = await client.post(f"/disputes/{d['id']}/resolve", json={"outcome": "won"}, headers=admin_h)
++    assert r.status_code == 409
++
++
++async def test_accept_liability_loses_dispute(client, merchant_h):
++    d = await open_dispute(client, merchant_h)
++    r = await client.post(f"/disputes/{d['id']}/accept", json={}, headers=merchant_h)
++    assert r.status_code == 200 and r.json()["status"] == "lost"
++
++
++async def test_expired_deadline_blocks_submission(client, merchant_h):
++    d = await open_dispute(client, merchant_h)
++    await upload(client, merchant_h, d["id"], "shipping_proof")
++    async with AsyncSessionLocal() as db:
++        await db.execute(text("update disputes set response_due_at = '2020-01-01 00:00:00'"))
++        await db.commit()
++    r = await client.post(f"/disputes/{d['id']}/submit", json={}, headers=merchant_h)
++    assert r.status_code == 409 and "deadline" in r.json()["detail"]
++
++
++async def test_visa_ce3_path_submits_without_documents(client, merchant_h):
++    d = await open_dispute(
++        client, merchant_h, claim_type="unauthorized_card_absent",
++        transaction_date="2026-06-01",
++        transaction_signals={"ip_address": "203.0.113.7", "device_id": "dev-1"},
++    )
++    did = d["id"]
++    assert (await client.post(f"/disputes/{did}/submit", json={}, headers=merchant_h)).status_code == 422
++
++    priors = [
++        {"transaction_id": "old1", "date": "2025-12-01", "ip_address": "203.0.113.7", "device_id": "dev-1"},
++        {"transaction_id": "old2", "date": "2025-11-01", "ip_address": "203.0.113.7", "device_id": "dev-1"},
++    ]
++    r = await client.put(f"/disputes/{did}/prior-transactions", json={"prior_transactions": priors}, headers=merchant_h)
++    assert r.status_code == 200
++    v = (await client.get(f"/disputes/{did}/validation", headers=merchant_h)).json()
++    assert v["ready"] and v["compelling_evidence_3_0"]["applicable"] and v["compelling_evidence_3_0"]["satisfied"]
++    assert (await client.post(f"/disputes/{did}/submit", json={}, headers=merchant_h)).json()["status"] == "under_review"
++    # locked after submission
++    r = await client.put(f"/disputes/{did}/prior-transactions", json={"prior_transactions": []}, headers=merchant_h)
++    assert r.status_code == 409
++
++
++async def test_mastercard_gets_no_ce3(client, merchant_h):
++    d = await open_dispute(client, merchant_h, MC_PAN, claim_type="unauthorized_card_absent")
++    v = (await client.get(f"/disputes/{d['id']}/validation", headers=merchant_h)).json()
++    assert v["compelling_evidence_3_0"]["applicable"] is False
++
++
++# --- evidence -------------------------------------------------------------------------
++async def test_evidence_roundtrip_is_encrypted_at_rest(client, merchant_h):
++    d = await open_dispute(client, merchant_h)
++    secret = PDF + b"SENSITIVE-CUSTOMER-NAME-JANE-DOE"
++    r = await upload(client, merchant_h, d["id"], "shipping_proof", "../../etc/passwd.pdf", secret)
++    assert r.status_code == 201, r.text
++    ev = r.json()
++    assert ev["original_filename"] == "passwd.pdf" and ev["content_type"] == "application/pdf"
++
++    files = [f for f in glob.glob(os.path.join(settings.EVIDENCE_LOCAL_DIR, "**", "*"), recursive=True) if os.path.isfile(f)]
++    assert len(files) == 1
++    assert b"SENSITIVE-CUSTOMER-NAME" not in open(files[0], "rb").read()
++    assert (os.stat(files[0]).st_mode & 0o077) == 0  # owner-only permissions
++
++    dl = await client.get(f"/disputes/{d['id']}/evidence/{ev['id']}/download", headers=merchant_h)
++    assert dl.status_code == 200 and dl.content == secret
++    assert dl.headers["content-disposition"].startswith("attachment")
++
++
++async def test_evidence_download_is_access_controlled(client, merchant_h, other_h):
++    d = await open_dispute(client, merchant_h)
++    ev = (await upload(client, merchant_h, d["id"])).json()
++    assert (await client.get(f"/disputes/{d['id']}/evidence/{ev['id']}/download", headers=other_h)).status_code == 404
++
++
++async def test_evidence_rejects_bad_files(client, merchant_h):
++    did = (await open_dispute(client, merchant_h))["id"]
++    assert (await upload(client, merchant_h, did, name="x.exe", data=b"MZ\x90\x00")).status_code == 422
++    assert (await upload(client, merchant_h, did, name="x.pdf", data=b"<html>not a pdf</html>")).status_code == 422
++    assert (await upload(client, merchant_h, did, data=b"")).status_code == 422
++    assert (await upload(client, merchant_h, did, data=PDF + b"0" * settings.EVIDENCE_MAX_FILE_BYTES)).status_code == 413
++    assert (await upload(client, merchant_h, did, category="bogus")).status_code == 422
++    assert (await upload(client, merchant_h, did, name="log.txt", data=b"GET /download 200\n")).status_code == 201
++
++
++async def test_evidence_duplicates_and_post_submission_uploads_are_refused(client, merchant_h):
++    did = (await open_dispute(client, merchant_h))["id"]
++    assert (await upload(client, merchant_h, did, "shipping_proof")).status_code == 201
++    assert (await upload(client, merchant_h, did, "shipping_proof")).status_code == 409
++    assert len(glob.glob(os.path.join(settings.EVIDENCE_LOCAL_DIR, "**", "*"), recursive=True)) >= 1
++    await client.post(f"/disputes/{did}/submit", json={}, headers=merchant_h)
++    assert (await upload(client, merchant_h, did, "shipping_proof", data=PDF + b"x")).status_code == 409
++
++
++# --- audit ----------------------------------------------------------------------------
++async def test_audit_trail_records_actions_without_secrets(client, merchant_h):
++    d = await open_dispute(client, merchant_h)
++    ev = (await upload(client, merchant_h, d["id"], "shipping_proof")).json()
++    await client.get(f"/disputes/{d['id']}/evidence/{ev['id']}/download", headers=merchant_h)
++    async with AsyncSessionLocal() as db:
++        rows = (await db.execute(text("select action, detail from audit_logs"))).all()
++    actions = {r[0] for r in rows}
++    assert {"card.tokenize", "dispute.create", "evidence.upload", "evidence.download"} <= actions
++    blob = json.dumps([r[1] for r in rows if isinstance(r[1], dict)] + [str(r[1]) for r in rows])
++    assert "4111111111111111" not in blob and "tok_" not in blob
++
++
++async def test_reason_code_catalogue(client, merchant_h):
++    r = await client.get("/reason-codes?network=visa", headers=merchant_h)
++    assert r.status_code == 200 and "10.4" in {c["code"] for c in r.json()}
++    r = await client.get("/reason-codes/resolve?network=mastercard&claim_type=unauthorized_card_absent", headers=merchant_h)
++    assert r.json()["code"] == "4837"
++    assert (await client.get("/reason-codes/resolve?network=amex&claim_type=x", headers=merchant_h)).status_code == 422
++
++
++# --- startup / CLI --------------------------------------------------------------------
++def test_startup_validation_rejects_weak_config(monkeypatch):
++    from app.core import crypto
++
++    crypto.validate_security_config()  # test env is valid
++    monkeypatch.setattr(settings, "SECRET_KEY", "too-short")
++    with pytest.raises(RuntimeError):
++        crypto.validate_security_config()
++    monkeypatch.setattr(settings, "SECRET_KEY", "x" * 40)
++    monkeypatch.setattr(settings, "ENVIRONMENT", "production")
++    monkeypatch.setattr(settings, "BACKEND_CORS_ORIGINS", "*")
++    with pytest.raises(RuntimeError):
++        crypto.validate_security_config()
++
++
++async def test_key_rotation_cli_rewraps_cards_and_evidence(client, merchant_h, monkeypatch):
++    from app import cli
++    from app.core import crypto
++    from app.core.crypto import Crypto, StaticKeyProvider
++    from app.services import tokenizer
++
++    token = await tokenize(client, merchant_h)
++    d = await open_dispute(client, merchant_h, transaction_id="rot1")
++    ev = (await upload(client, merchant_h, d["id"], "shipping_proof")).json()
++
++    k_old = base64.b64decode(os.environ["ENCRYPTION_KEYS"].split(":")[1])
++    new = Crypto(StaticKeyProvider({"v1": k_old, "v2": b"\x05" * 32}, "v2"))
++    monkeypatch.setattr(crypto, "get_crypto", lambda: new)
++    monkeypatch.setattr(cli, "get_crypto", lambda: new)
++    monkeypatch.setattr(tokenizer, "get_crypto", lambda: new)
++    from app.services import evidence as evidence_service
++    monkeypatch.setattr(evidence_service, "get_crypto", lambda: new)
++
++    await cli.rotate_keys(batch_size=1)
++    async with AsyncSessionLocal() as db:
++        keys = (await db.execute(text("select enc_key_id from cards union all select enc_key_id from evidence"))).scalars().all()
++    assert keys and set(keys) == {"v2"}
++
++    # still readable afterwards; and with v1 dropped from the keyring
++    retired = Crypto(StaticKeyProvider({"v2": b"\x05" * 32}, "v2"))
++    monkeypatch.setattr(evidence_service, "get_crypto", lambda: retired)
++    dl = await client.get(f"/disputes/{d['id']}/evidence/{ev['id']}/download", headers=merchant_h)
++    assert dl.status_code == 200 and dl.content == PDF
++    async with AsyncSessionLocal() as db:
++        from sqlalchemy import select
++        from app.models.models import Card
++        card = (await db.execute(select(Card).where(Card.token == token))).scalar_one()
++    monkeypatch.setattr(tokenizer, "get_crypto", lambda: retired)
++    assert tokenizer.detokenize(card).pan == "4111111111111111"
++
++
++@pytest.mark.skipif(settings.DATABASE_URL.startswith("sqlite"), reason="needs row-level locking (PostgreSQL)")
++async def test_concurrent_conflicting_transitions_only_one_wins(client, merchant_h):
++    import asyncio
++
++    d = await open_dispute(client, merchant_h)
++    did = d["id"]
++    await upload(client, merchant_h, did, "shipping_proof")
++    results = await asyncio.gather(
++        client.post(f"/disputes/{did}/submit", json={}, headers=merchant_h),
++        client.post(f"/disputes/{did}/accept", json={}, headers=merchant_h),
++    )
++    assert sorted(r.status_code for r in results) == [200, 409]
++    final = (await client.get(f"/disputes/{did}", headers=merchant_h)).json()
++    assert len(final["events"]) == 2  # open + exactly one transition
++
++
++async def test_commit_failure_is_not_reported_as_success(client, merchant_h, monkeypatch):
++    from sqlalchemy.ext.asyncio import AsyncSession
++
++    async def boom(self):
++        raise RuntimeError("commit failed")
++
++    monkeypatch.setattr(AsyncSession, "commit", boom)
++    import httpx
++
++    transport = httpx.ASGITransport(app=client._transport.app, raise_app_exceptions=False)
++    async with httpx.AsyncClient(transport=transport, base_url="http://test/api/v1") as c:
++        r = await c.post("/cards/tokenize", json={"pan": VISA_PAN, "exp_month": 12, "exp_year": 2099}, headers=merchant_h)
++    assert r.status_code == 500
++
++
++async def test_unicode_digit_pans_are_rejected_cleanly(client, merchant_h):
++    for pan in ("4111111111111\u00b9\u00b9\u00b9", "\u0665\u0665\u0665\u0665\u0665\u0665\u0665\u0665\u0665\u0665\u0665\u0665\u0664\u0664\u0664\u0664"):
++        r = await client.post("/cards/tokenize", json={"pan": pan, "exp_month": 12, "exp_year": 2099}, headers=merchant_h)
++        assert r.status_code == 422
++
++
++async def test_resubmitting_pan_with_new_expiry_updates_it(client, merchant_h):
++    from sqlalchemy import select
++
++    from app.models.models import Card
++    from app.services import tokenizer
++
++    t = await tokenize(client, merchant_h, year=2090)
++    assert await tokenize(client, merchant_h, year=2095) == t
++    async with AsyncSessionLocal() as db:
++        card = (await db.execute(select(Card).where(Card.token == t))).scalar_one()
++    assert tokenizer.detokenize(card).exp_year == 2095
++
++
++def test_detokenized_card_repr_hides_pan():
++    from app.services.tokenizer import CardData
++
++    assert "4111" not in repr(CardData(pan="4111111111111111", exp_month=1, exp_year=2099))
++
++
++async def test_oversized_request_is_rejected_before_parsing(client, merchant_h):
++    did = (await open_dispute(client, merchant_h))["id"]
++    big = b"%PDF-" + b"0" * (settings.EVIDENCE_MAX_FILE_BYTES + 200_000)
++    r = await upload(client, merchant_h, did, "shipping_proof", data=big)
++    assert r.status_code == 413
+diff --git a/tests/test_crypto.py b/tests/test_crypto.py
+new file mode 100644
+index 0000000..8833eeb
+--- /dev/null
++++ b/tests/test_crypto.py
+@@ -0,0 +1,105 @@
++import base64
++import os
++
++import pytest
++
++from app.core.crypto import (
++    Crypto,
++    CryptoError,
++    StaticKeyProvider,
++    fingerprint,
++    load_fingerprint_key,
++    parse_keys,
++)
++
++
++def _crypto(active="v1", **keys) -> Crypto:
++    keys = keys or {"v1": os.urandom(32)}
++    return Crypto(StaticKeyProvider(keys, active))
++
++
++def test_roundtrip_and_ciphertext_hides_plaintext():
++    c = _crypto()
++    env = c.encrypt(b"4111111111111111", b"card:1")
++    assert b"4111111111111111" not in env.ciphertext + env.wrapped_dek
++    assert c.decrypt(env, b"card:1") == b"4111111111111111"
++
++
++def test_each_encryption_uses_fresh_nonce_and_data_key():
++    c = _crypto()
++    a, b = c.encrypt(b"same", b"x"), c.encrypt(b"same", b"x")
++    assert a.nonce != b.nonce and a.wrapped_dek != b.wrapped_dek and a.ciphertext != b.ciphertext
++
++
++def test_wrong_aad_is_rejected():
++    c = _crypto()
++    env = c.encrypt(b"secret", b"card:1")
++    with pytest.raises(CryptoError):
++        c.decrypt(env, b"card:2")  # ciphertext moved to another record
++
++
++def test_tampered_ciphertext_is_rejected():
++    c = _crypto()
++    env = c.encrypt(b"secret", b"a")
++    bad = type(env)(env.key_id, env.wrapped_dek, env.nonce, env.ciphertext[:-1] + bytes([env.ciphertext[-1] ^ 1]))
++    with pytest.raises(CryptoError):
++        c.decrypt(bad, b"a")
++
++
++def test_wrong_master_key_is_rejected():
++    env = _crypto(v1=b"\x01" * 32).encrypt(b"secret", b"a")
++    with pytest.raises(CryptoError):
++        _crypto(v1=b"\x09" * 32).decrypt(env, b"a")
++
++
++def test_rotation_rewraps_without_touching_payload():
++    k1, k2 = os.urandom(32), os.urandom(32)
++    old = Crypto(StaticKeyProvider({"v1": k1}, "v1"))
++    env = old.encrypt(b"secret", b"a")
++
++    new = Crypto(StaticKeyProvider({"v1": k1, "v2": k2}, "v2"))
++    rewrapped = new.rewrap(env)
++    assert rewrapped.key_id == "v2" and rewrapped.ciphertext == env.ciphertext
++    assert new.decrypt(rewrapped, b"a") == b"secret"
++
++    retired_v1 = Crypto(StaticKeyProvider({"v2": k2}, "v2"))  # v1 removed after rotation
++    assert retired_v1.decrypt(rewrapped, b"a") == b"secret"
++    with pytest.raises(CryptoError):
++        retired_v1.decrypt(env, b"a")
++
++
++def test_rewrap_is_noop_for_active_key():
++    c = _crypto()
++    env = c.encrypt(b"x", b"a")
++    assert c.rewrap(env) is env
++
++
++def test_provider_validation():
++    with pytest.raises(CryptoError):
++        StaticKeyProvider({}, "v1")
++    with pytest.raises(CryptoError):
++        StaticKeyProvider({"v1": b"\x00" * 32}, "v2")
++    with pytest.raises(CryptoError):
++        StaticKeyProvider({"v1": b"short"}, "v1")  # not AES-256
++
++
++def test_parse_keys():
++    b64 = base64.b64encode(b"\x07" * 32).decode()
++    assert parse_keys(f"a:{b64}, b:{b64}") == {"a": b"\x07" * 32, "b": b"\x07" * 32}
++    for bad in ("nocolon", "a:", ":abc", "a:!!notbase64!!"):
++        with pytest.raises(CryptoError):
++            parse_keys(bad)
++
++
++def test_fingerprint_is_keyed_and_deterministic():
++    k1, k2 = b"\x01" * 32, b"\x02" * 32
++    assert fingerprint("4111111111111111", k1) == fingerprint("4111111111111111", k1)
++    assert fingerprint("4111111111111111", k1) != fingerprint("4111111111111111", k2)
++    assert "4111" not in fingerprint("4111111111111111", k1)
++
++
++def test_fingerprint_key_must_be_strong():
++    with pytest.raises(CryptoError):
++        load_fingerprint_key(base64.b64encode(b"short").decode())
++    with pytest.raises(CryptoError):
++        load_fingerprint_key("%%%")
+diff --git a/tests/test_services.py b/tests/test_services.py
+new file mode 100644
+index 0000000..b26e512
+--- /dev/null
++++ b/tests/test_services.py
+@@ -0,0 +1,212 @@
++import uuid
++from datetime import date, timedelta
++
++import pytest
++
++from app.models.enums import ClaimType, DisputeStatus, EvidenceCategory, Network, Role
++from app.models.models import Dispute, Evidence, User
++from app.services import compelling_evidence as ce
++from app.services.reason_codes import REQUIRED_EVIDENCE, list_reason_codes, resolve_reason_code
++from app.services.state_machine import InvalidTransition, TransitionForbidden, apply_transition
++from app.services.tokenizer import detect_brand, luhn_valid, normalize_pan, TokenizationError
++
++
++# --- tokenizer helpers -------------------------------------------------------------
++@pytest.mark.parametrize("pan", ["4111111111111111", "5555555555554444", "4012888888881881", "2223003122003222"])
++def test_luhn_accepts_valid(pan):
++    assert luhn_valid(pan)
++
++
++@pytest.mark.parametrize("pan", ["4111111111111112", "5555555555554445", "1234567812345678"])
++def test_luhn_rejects_invalid(pan):
++    assert not luhn_valid(pan)
++
++
++def test_brand_detection():
++    assert detect_brand("4111111111111111") == Network.VISA
++    assert detect_brand("4222222222222") == Network.VISA  # 13-digit
++    assert detect_brand("5555555555554444") == Network.MASTERCARD
++    assert detect_brand("2223003122003222") == Network.MASTERCARD  # 2-series
++    assert detect_brand("378282246310005") is None  # Amex unsupported
++    assert detect_brand("6011111111111117") is None
++
++
++def test_normalize_pan():
++    assert normalize_pan("4111 1111-1111 1111") == "4111111111111111"
++    with pytest.raises(TokenizationError):
++        normalize_pan("4111abcd")
++
++
++# --- reason codes --------------------------------------------------------------------
++def test_headline_mappings_from_readme():
++    v = resolve_reason_code(Network.VISA, ClaimType.UNAUTHORIZED_CARD_ABSENT)
++    m = resolve_reason_code(Network.MASTERCARD, ClaimType.UNAUTHORIZED_CARD_ABSENT)
++    assert (v.code, v.title) == ("10.4", "Other Fraud - Card-Absent Environment")
++    assert (m.code, m.title) == ("4837", "No Cardholder Authorization")
++
++
++def test_every_claim_type_is_covered_on_both_networks():
++    for claim in ClaimType:
++        assert claim in REQUIRED_EVIDENCE
++        for net in Network:
++            assert resolve_reason_code(net, claim).code
++
++
++def test_visa_codes_look_like_visa_and_mastercard_like_mastercard():
++    for rc in list_reason_codes(Network.VISA):
++        assert "." in rc.code
++    for rc in list_reason_codes(Network.MASTERCARD):
++        assert rc.code.isdigit() and len(rc.code) == 4
++    assert len({(r.network, r.code) for r in list_reason_codes()}) == len(list_reason_codes())
++
++
++# --- state machine -------------------------------------------------------------------
++def _dispute(status=DisputeStatus.OPEN) -> Dispute:
++    return Dispute(id=uuid.uuid4(), status=status)
++
++
++def _user(role: Role) -> User:
++    return User(id=uuid.uuid4(), role=role)
++
++
++S = DisputeStatus
++
++
++@pytest.mark.parametrize(
++    "frm,to,role",
++    [(S.OPEN, S.UNDER_REVIEW, Role.MERCHANT), (S.OPEN, S.LOST, Role.MERCHANT),
++     (S.UNDER_REVIEW, S.WON, Role.ADMIN), (S.UNDER_REVIEW, S.LOST, Role.ADMIN)],
++)
++def test_allowed_transitions(frm, to, role):
++    d = _dispute(frm)
++    event = apply_transition(d, to, _user(role), "note")
++    assert d.status == to and event.from_status == frm and event.to_status == to
++
++
++@pytest.mark.parametrize(
++    "frm,to",
++    [(S.OPEN, S.WON), (S.UNDER_REVIEW, S.OPEN), (S.WON, S.LOST), (S.LOST, S.WON),
++     (S.WON, S.OPEN), (S.LOST, S.UNDER_REVIEW), (S.OPEN, S.OPEN)],
++)
++def test_illegal_transitions(frm, to):
++    with pytest.raises(InvalidTransition):
++        apply_transition(_dispute(frm), to, _user(Role.ADMIN))
++
++
++def test_merchant_cannot_decide_outcome():
++    for to in (S.WON, S.LOST):
++        with pytest.raises(TransitionForbidden):
++            apply_transition(_dispute(S.UNDER_REVIEW), to, _user(Role.MERCHANT))
++
++
++def test_terminal_states_set_resolved_at():
++    d = _dispute(S.UNDER_REVIEW)
++    apply_transition(d, S.WON, _user(Role.ADMIN))
++    assert d.resolved_at is not None
++
++
++# --- Compelling Evidence 3.0 ----------------------------------------------------------
++TXN_DATE = date(2026, 6, 1)
++SIGNALS = {"ip_address": "203.0.113.7", "device_id": "dev-1", "account_id": "acct-9",
++           "shipping_address": "1 Main St", "is_physical_goods": False}
++
++
++def prior(tid, days_before=200, undisputed=True, **over):
++    p = {"transaction_id": tid, "date": (TXN_DATE - timedelta(days=days_before)).isoformat(),
++         "ip_address": "203.0.113.7", "device_id": "dev-1", "account_id": None,
++         "shipping_address": None, "undisputed": undisputed}
++    p.update(over)
++    return p
++
++
++def visa_104(priors, signals=None, evidence=()):
++    d = Dispute(id=uuid.uuid4(), network=Network.VISA, reason_code="10.4",
++                claim_type=ClaimType.UNAUTHORIZED_CARD_ABSENT, transaction_id="txn_now",
++                transaction_date=TXN_DATE, transaction_signals=signals or dict(SIGNALS),
++                prior_transactions=priors)
++    d.evidence = [Evidence(category=c) for c in evidence]
++    return d
++
++
++def test_ce3_satisfied_with_two_good_priors():
++    r = ce.validate_defence(visa_104([prior("a"), prior("b", 150)]))
++    assert r.ce3_applicable and r.ce3_satisfied and r.ready
++    assert not r.documentary.passed  # ready purely via CE 3.0
++
++
++def test_ce3_needs_two_priors():
++    r = ce.validate_defence(visa_104([prior("a")]))
++    assert not r.ce3_satisfied and not r.ready
++
++
++@pytest.mark.parametrize("days", [119, 366, 0, 30])
++def test_ce3_window_is_120_to_365_days(days):
++    r = ce.validate_defence(visa_104([prior("a", days), prior("b", days)]))
++    assert not r.ce3_satisfied
++    assert "days before" in r.ce3_checks[0].detail
++
++
++@pytest.mark.parametrize("days", [120, 365])
++def test_ce3_window_boundaries_inclusive(days):
++    assert ce.validate_defence(visa_104([prior("a", days), prior("b", days)])).ce3_satisfied
++
++
++def test_ce3_ignores_disputed_priors_duplicates_and_self():
++    priors = [prior("a", undisputed=False), prior("b"), prior("b"), prior("txn_now")]
++    r = ce.validate_defence(visa_104(priors))
++    assert not r.ce3_satisfied
++    d = r.ce3_checks[0].detail
++    assert "not marked undisputed" in d and "duplicate" in d and "disputed transaction itself" in d
++
++
++def test_ce3_needs_two_matching_elements_including_ip_or_device():
++    # only one element matches
++    weak = [prior("a", device_id="other"), prior("b", device_id="other")]
++    assert not ce.validate_defence(visa_104(weak)).ce3_satisfied
++    # two elements match but neither is IP/device (account + address)
++    soft = {"account_id": "acct-9", "shipping_address": "1 Main St"}
++    p = [prior("a", ip_address=None, device_id=None, account_id="acct-9", shipping_address="1 Main St"),
++         prior("b", ip_address=None, device_id=None, account_id="acct-9", shipping_address="1 Main St")]
++    r = ce.validate_defence(visa_104(p, signals={**SIGNALS, **soft}))
++    assert not r.ce3_satisfied and "IP address or device ID" in r.ce3_checks[0].detail
++    # IP + account is fine
++    ok = [prior("a", device_id=None, account_id="acct-9"), prior("b", device_id=None, account_id="acct-9")]
++    assert ce.validate_defence(visa_104(ok)).ce3_satisfied
++
++
++def test_ce3_matching_is_case_insensitive_and_ignores_blanks():
++    assert ce.matching_elements({"ip_address": " ABC ", "device_id": ""}, {"ip_address": "abc", "device_id": ""}) == ["ip_address"]
++
++
++def test_ce3_physical_goods_require_shipping_match():
++    sig = {**SIGNALS, "is_physical_goods": True}
++    no_ship = [prior("a"), prior("b")]
++    assert not ce.validate_defence(visa_104(no_ship, signals=sig)).ce3_satisfied
++    ship = [prior("a", shipping_address="1 main st"), prior("b", shipping_address="1 MAIN ST")]
++    assert ce.validate_defence(visa_104(ship, signals=sig)).ce3_satisfied
++
++
++def test_ce3_malformed_prior_date_does_not_crash():
++    r = ce.validate_defence(visa_104([{"transaction_id": "a", "date": "garbage", "undisputed": True}]))
++    assert not r.ce3_satisfied and "invalid date" in r.ce3_checks[0].detail
++
++
++def test_ce3_not_applicable_to_other_codes_or_mastercard():
++    d = visa_104([prior("a"), prior("b")])
++    d.reason_code = "13.1"
++    assert not ce.validate_defence(d).ce3_applicable
++    d = visa_104([prior("a"), prior("b")])
++    d.network = Network.MASTERCARD
++    d.reason_code = "4837"
++    r = ce.validate_defence(d)
++    assert not r.ce3_applicable and not r.ready
++
++
++def test_documentary_evidence_alone_is_enough():
++    r = ce.validate_defence(visa_104([], evidence=[EvidenceCategory.AUTHORIZATION_RECORD]))
++    assert r.ready and r.documentary.passed and not r.ce3_satisfied
++
++
++def test_irrelevant_evidence_category_does_not_count():
++    r = ce.validate_defence(visa_104([], evidence=[EvidenceCategory.REFUND_RECORD]))
++    assert not r.ready
+diff --git a/tests/test_storage.py b/tests/test_storage.py
+new file mode 100644
+index 0000000..e8f9eca
+--- /dev/null
++++ b/tests/test_storage.py
+@@ -0,0 +1,45 @@
++import pytest
++
++from app.services.storage import LocalStorage, S3Storage, StorageError
++
++KEY = "ab" * 16
++
++
++@pytest.mark.parametrize("bad", ["../../etc/passwd", "a/b", "", "AB" * 16, "ab" * 15, "ab" * 17, "..", "/abs"])
++async def test_local_storage_rejects_non_opaque_keys(tmp_path, bad):
++    s = LocalStorage(str(tmp_path))
++    for op in (lambda: s.put(bad, b"x"), lambda: s.get(bad), lambda: s.delete(bad)):
++        with pytest.raises(StorageError):
++            await op()
++
++
++async def test_local_storage_roundtrip_and_missing(tmp_path):
++    s = LocalStorage(str(tmp_path))
++    await s.put(KEY, b"blob")
++    assert await s.get(KEY) == b"blob"
++    await s.put(KEY, b"blob2")  # overwrite is atomic
++    assert await s.get(KEY) == b"blob2"
++    await s.delete(KEY)
++    await s.delete(KEY)  # idempotent
++    with pytest.raises(StorageError):
++        await s.get(KEY)
++
++
++async def test_s3_storage_roundtrip(monkeypatch):
++    boto3 = pytest.importorskip("boto3")
++    moto = pytest.importorskip("moto")
++    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test")
++    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test")
++    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
++    with moto.mock_aws():
++        boto3.client("s3").create_bucket(Bucket="gc-test")
++        s = S3Storage("gc-test", "evidence/", None)
++        await s.put(KEY, b"blob")
++        assert await s.get(KEY) == b"blob"
++        head = boto3.client("s3").head_object(Bucket="gc-test", Key=f"evidence/{KEY}")
++        assert head["ServerSideEncryption"] == "AES256"
++        await s.delete(KEY)
++        with pytest.raises(StorageError):
++            await s.get(KEY)
++        with pytest.raises(StorageError):
++            await s.put("../x", b"y")
+-- 
+2.43.0
+

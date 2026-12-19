@@ -31,5 +31,5 @@ class Base(DeclarativeBase):
 
 
 # Import all model modules here so they register on Base.metadata and
-# Alembic autogenerate can see them, e.g.:
-# from app.models.user import User  # noqa: F401
+# Alembic autogenerate can see them.
+from app.models import models  # noqa: E402,F401

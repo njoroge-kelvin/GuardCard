@@ -1,16 +1,17 @@
 [project]
 name = "app"
 version = "0.1.0"
-description = ""
+description = "Compliance-first chargeback/dispute management API"
 requires-python = ">=3.11"
 dependencies = [
     "fastapi",
     "uvicorn[standard]",
     "sqlalchemy[asyncio]",
     "alembic",
+    "pydantic[email]",
     "pydantic-settings",
     "asyncpg",
-    "passlib[bcrypt]",
+    "bcrypt>=4.1",
     "python-jose[cryptography]",
     "cryptography",
     "boto3",
@@ -22,6 +23,8 @@ test = [
     "pytest",
     "pytest-asyncio",
     "httpx",
+    "aiosqlite",
+    "moto[s3]",
 ]
 
 [build-system]
@@ -33,3 +36,6 @@ packages = ["app"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "session"
+asyncio_default_test_loop_scope = "session"
+testpaths = ["tests"]
