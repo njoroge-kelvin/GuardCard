@@ -22,6 +22,7 @@ from app.core.security import (
 from app.models.enums import Role
 from app.models.models import Merchant, User
 from app.schemas.schemas import RefreshRequest, RegisterRequest, TokenPair, UserOut
+from app.services.audit import audit
 
 router = APIRouter()
 log = logging.getLogger("guardcard.auth")
@@ -58,6 +59,7 @@ async def register(body: RegisterRequest, db: DB) -> User:
             db.add_all([merchant, user])
     except IntegrityError:
         raise HTTPException(status.HTTP_409_CONFLICT, "Email already registered") from None
+    audit(db, user, "user.register", "user", user.id, merchant_id=merchant.id)
     return user
 
 
@@ -80,6 +82,8 @@ async def login(
         verify_password, form.password, user.hashed_password if user else dummy_hash()
     )
     if not (user and ok and user.is_active):
+        # PCI DSS 10.2: failed logins must be logged. Commit before raising (get_db rolls back on errors).
+        audit(db, user, "auth.login_failed", "user", user.id if user else None)
         await db.commit()
         log.warning("failed login attempt")
         raise HTTPException(
@@ -91,6 +95,7 @@ async def login(
         user.hashed_password
     ):  # transparently upgrade the work factor on successful login
         user.hashed_password = await asyncio.to_thread(hash_password, form.password)
+    audit(db, user, "auth.login", "user", user.id)
     return _pair(user)
 
 
@@ -113,6 +118,7 @@ async def refresh(request: Request, response: Response, body: RefreshRequest, db
             user = None
     if user is None or not user.is_active:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid or expired refresh token")
+    audit(db, user, "auth.refresh", "user", user.id)
     return _pair(user)
 
 
