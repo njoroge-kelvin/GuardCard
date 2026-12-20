@@ -1,5 +1,6 @@
 import uuid
-from typing import Annotated
+from collections.abc import Callable, Coroutine
+from typing import Annotated, Any
 
 from fastapi import Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer
@@ -9,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import settings
 from app.core.security import decode_token
 from app.db.session import get_db
+from app.models.enums import Role
 from app.models.models import User
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl=f"{settings.API_V1_PREFIX}/auth/login")
@@ -39,3 +41,33 @@ async def get_current_user(token: Annotated[str, Depends(oauth2_scheme)], db: DB
 
 
 CurrentUser = Annotated[User, Depends(get_current_user)]
+
+
+def require_role(*roles: Role) -> Callable[..., Coroutine[Any, Any, User]]:
+    """Dependency factory: 403 unless the authenticated user has one of ``roles``.
+
+    Usage: ``user: Annotated[User, Depends(require_role(Role.ADMIN))]``
+    """
+    allowed = frozenset(roles)
+
+    async def _dependency(user: CurrentUser) -> User:
+        if user.role not in allowed:
+            raise HTTPException(
+                status.HTTP_403_FORBIDDEN,
+                "You do not have permission to perform this action",
+            )
+        return user
+
+    return _dependency
+
+
+AdminUser = Annotated[User, Depends(require_role(Role.ADMIN))]
+
+
+async def _merchant_user(user: CurrentUser) -> User:
+    if user.merchant_id is None:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "This action requires a merchant account")
+    return user
+
+
+MerchantUser = Annotated[User, Depends(_merchant_user)]
