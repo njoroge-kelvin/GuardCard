@@ -14,5 +14,19 @@ os.environ.update(
     BACKEND_CORS_ORIGINS="http://localhost",
 )
 
+import pytest_asyncio
+
+from app.db.base import Base
+from app.db.session import AsyncSessionLocal, engine
 
 PASSWORD = "correct horse battery staple"
+
+
+@pytest_asyncio.fixture(autouse=True)
+async def _db():
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.drop_all)
+        await conn.run_sync(Base.metadata.create_all)
+    async with AsyncSessionLocal() as db:
+        await db.commit()
+    yield

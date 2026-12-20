@@ -6,8 +6,18 @@ python -m app.cli rotate-keys [--batch-size N]  (re-wrap all data keys under the
 """
 
 import argparse
+import asyncio
 import base64
+import getpass
 import os
+import sys
+
+from sqlalchemy import select
+
+from app.core.security import hash_password
+from app.db.session import AsyncSessionLocal
+from app.models.enums import Role
+from app.models.models import User
 
 
 def generate_keys() -> None:
@@ -17,14 +27,39 @@ def generate_keys() -> None:
     print(f"FINGERPRINT_KEY={base64.b64encode(os.urandom(32)).decode()}")
 
 
+async def create_admin(email: str, password: str) -> None:
+    if len(password) < 12:
+        sys.exit("Password must be at least 12 characters")
+    async with AsyncSessionLocal() as db:
+        existing = (
+            await db.execute(select(User).where(User.email == email.lower()))
+        ).scalar_one_or_none()
+        if existing:
+            sys.exit(f"User {email} already exists")
+        db.add(
+            User(
+                email=email.lower(),
+                hashed_password=hash_password(password),
+                role=Role.ADMIN,
+            )
+        )
+        await db.commit()
+    print(f"Created admin {email}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="app.cli")
     sub = parser.add_subparsers(dest="cmd", required=True)
     sub.add_parser("generate-keys")
+    p = sub.add_parser("create-admin")
+    p.add_argument("email")
     args = parser.parse_args()
 
     if args.cmd == "generate-keys":
         generate_keys()
+    if args.cmd == "create-admin":
+        password = os.environ.get("GUARDCARD_ADMIN_PASSWORD") or getpass.getpass("Password: ")
+        asyncio.run(create_admin(args.email, password))
 
 
 if __name__ == "__main__":
