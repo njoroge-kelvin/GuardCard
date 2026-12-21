@@ -10,7 +10,8 @@ services:
       BACKEND_CORS_ORIGINS: "http://localhost:3000"
       EVIDENCE_LOCAL_DIR: /data/evidence
       # Required: generate with `python -m app.cli generate-keys` and put them in .env
-      SECRET_KEY: ${SECRET_KEY:?run 'python -m app.cli generate-keys' and add the output to .env}
+      JWT_KEYS: ${JWT_KEYS:?run 'python -m app.cli generate-keys' and add the output to .env}
+      JWT_ACTIVE_KEY_ID: ${JWT_ACTIVE_KEY_ID:?missing JWT_ACTIVE_KEY_ID}
       ENCRYPTION_KEYS: ${ENCRYPTION_KEYS:?missing ENCRYPTION_KEYS}
       ENCRYPTION_ACTIVE_KEY_ID: ${ENCRYPTION_ACTIVE_KEY_ID:?missing ENCRYPTION_ACTIVE_KEY_ID}
       FINGERPRINT_KEY: ${FINGERPRINT_KEY:?missing FINGERPRINT_KEY}
