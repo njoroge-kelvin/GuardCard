@@ -1,0 +1,41 @@
+import uuid
+from typing import Annotated
+
+from fastapi import Depends, HTTPException, status
+from fastapi.security import OAuth2PasswordBearer
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.config import settings
+from app.core.security import decode_token
+from app.db.session import get_db
+from app.models.models import User
+
+oauth2_scheme = OAuth2PasswordBearer(tokenUrl=f"{settings.API_V1_PREFIX}/auth/login")
+
+# scope="function": the session is committed/rolled back when the endpoint returns but BEFORE the
+# response is sent. With the default ("request") scope the commit runs after the client already
+# has its 2xx, so a failed commit would be reported as success.
+DB = Annotated[AsyncSession, Depends(get_db, scope="function")]
+
+
+async def get_current_user(token: Annotated[str, Depends(oauth2_scheme)], db: DB) -> User:
+    unauthorized = HTTPException(
+        status.HTTP_401_UNAUTHORIZED,
+        "Invalid or expired credentials",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+    claims = decode_token(token, "access")  # refresh tokens are not accepted here
+    if claims is None:
+        raise unauthorized
+    try:
+        user_id = uuid.UUID(claims["sub"])
+    except ValueError:
+        raise unauthorized from None
+    user = (await db.execute(select(User).where(User.id == user_id))).scalar_one_or_none()
+    if user is None or not user.is_active:
+        raise unauthorized
+    return user
+
+
+CurrentUser = Annotated[User, Depends(get_current_user)]

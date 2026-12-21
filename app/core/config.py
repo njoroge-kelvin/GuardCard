@@ -16,6 +16,15 @@ class Settings(BaseSettings):
     # Comma-separated list of allowed origins, e.g. "http://localhost:3000,https://example.com"
     BACKEND_CORS_ORIGINS: str = "*"
 
+    # --- Auth -------------------------------------------------------------
+    # JWT signing keys, comma-separated "key_id:secret" pairs (secret >= 32 chars). Tokens carry the
+    # key id in their header, so rotation is: add a new key, make it active, remove the old one
+    # after the longest token lifetime (refresh tokens) has passed.
+    #   python -m app.cli generate-keys
+    JWT_KEYS: str = ""
+    JWT_ACTIVE_KEY_ID: str = ""
+    ACCESS_TOKEN_EXPIRE_MINUTES: int = 15
+    REFRESH_TOKEN_EXPIRE_DAYS: int = 7
     BCRYPT_ROUNDS: int = 12  # work factor; each +1 doubles the cost
 
     # --- Cryptography / key management -------------------------------------

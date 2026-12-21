@@ -1,10 +1,62 @@
 import pytest
-from sqlalchemy import text
+from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError
 
 from app.db.session import AsyncSessionLocal
 from app.models.enums import Role
-from app.models.models import User
+from app.models.models import Merchant, User
+from tests.conftest import PASSWORD
+
+
+async def test_register_creates_merchant_and_merchant_user(client):
+    r = await client.post(
+        "/auth/register",
+        json={
+            "email": "New@Example.com",
+            "password": PASSWORD,
+            "merchant_name": "Acme Ltd",
+        },
+    )
+    assert r.status_code == 201
+    body = r.json()
+    assert (
+        body["role"] == "merchant_user"
+        and body["email"] == "new@example.com"
+        and body["merchant_id"]
+    )
+    assert "password" not in r.text and "hashed" not in r.text
+    async with AsyncSessionLocal() as db:
+        m = (await db.execute(select(Merchant))).scalar_one()
+        assert m.name == "Acme Ltd" and str(m.id) == body["merchant_id"]
+
+
+async def test_register_rejects_duplicates_weak_passwords_and_privilege_escalation(
+    client,
+):
+    body = {"email": "a@example.com", "password": PASSWORD, "merchant_name": "A"}
+    assert (await client.post("/auth/register", json=body)).status_code == 201
+    assert (await client.post("/auth/register", json=body)).status_code == 409
+    assert (
+        await client.post(
+            "/auth/register",
+            json={**body, "email": "b@example.com", "password": "short"},
+        )
+    ).status_code == 422
+    assert (
+        await client.post(
+            "/auth/register", json={**body, "email": "c@example.com", "role": "admin"}
+        )
+    ).status_code == 422
+    assert (
+        await client.post(
+            "/auth/register",
+            json={**body, "email": "d@example.com", "merchant_name": ""},
+        )
+    ).status_code == 422
+    async with (
+        AsyncSessionLocal() as db
+    ):  # the failed duplicate must not leave an orphan merchant behind
+        assert len((await db.execute(select(Merchant))).scalars().all()) == 1
 
 
 async def test_database_forbids_merchant_users_without_a_merchant():

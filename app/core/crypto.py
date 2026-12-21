@@ -30,6 +30,7 @@ from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from app.core.config import settings
+from app.core.security import validate_jwt_config
 
 KEY_BYTES = 32
 NONCE_BYTES = 12
@@ -166,6 +167,7 @@ def validate_security_config() -> None:
     """Fail fast at startup. Raises CryptoError/RuntimeError on bad configuration."""
     get_crypto()
     get_fingerprint_key()
+    validate_jwt_config()
     if settings.ENVIRONMENT == "production":
         if "*" in settings.cors_origins:
             raise RuntimeError("BACKEND_CORS_ORIGINS must not be '*' in production")
