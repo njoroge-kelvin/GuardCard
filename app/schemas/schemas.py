@@ -48,3 +48,8 @@ class TokenPair(BaseModel):
 
 class RefreshRequest(_Strict):
     refresh_token: str
+
+
+class UserUpdate(_Strict):
+    role: Role | None = None
+    is_active: bool | None = None
