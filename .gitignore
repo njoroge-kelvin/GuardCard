@@ -11,3 +11,4 @@ data/
 .coverage
 coverage.xml
 .mypy_cache/
+.env.example
