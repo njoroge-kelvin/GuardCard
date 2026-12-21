@@ -39,11 +39,46 @@ class Settings(BaseSettings):
     # encryption keys: it must never be derivable from, or used as, an encryption key.
     FINGERPRINT_KEY: str = ""
 
+    # Days a merchant has to respond after a dispute is opened (network deadlines vary).
+    DISPUTE_RESPONSE_DAYS: int = 30
+
+    # --- Rate limiting (slowapi). Format: "<count>/<second|minute|hour|day>" -------------
+    RATE_LIMIT_ENABLED: bool = True
+    RATE_LIMIT_LOGIN: str = "5/minute"
+    RATE_LIMIT_TOKENIZE: str = "30/minute"
+    RATE_LIMIT_DEFAULT: str = "120/minute"
+    # "memory://" is per-process; use e.g. "redis://host:6379" when running more than one worker/instance.
+    RATE_LIMIT_STORAGE_URI: str = "memory://"
+
+    # --- Logging / headers -----------------------------------------------------------
+    LOG_LEVEL: str = "INFO"
+    # Send Strict-Transport-Security. None = on in production only (TLS is terminated upstream).
+    HSTS_ENABLED: bool | None = None
+
+    # --- Evidence storage --------------------------------------------------
+    EVIDENCE_STORAGE_BACKEND: Literal["local", "s3"] = "local"
+    EVIDENCE_LOCAL_DIR: str = "./data/evidence"
+    EVIDENCE_S3_BUCKET: str = ""
+    EVIDENCE_S3_PREFIX: str = "evidence/"
+    EVIDENCE_S3_ENDPOINT_URL: str | None = None  # e.g. MinIO / localstack
+    EVIDENCE_MAX_FILE_BYTES: int = 4 * 1024 * 1024  # per file
+    EVIDENCE_MAX_FILES_PER_DISPUTE: int = 50
+    # Malware scanning of uploads via ClamAV (clamd INSTREAM over TCP). When CLAMAV_HOST is unset only the
+    # built-in checks (EICAR test signature) run. With CLAMAV_FAIL_CLOSED an unreachable scanner rejects uploads.
+    CLAMAV_HOST: str | None = None
+    CLAMAV_PORT: int = 3310
+    CLAMAV_TIMEOUT_SECONDS: float = 10.0
+    CLAMAV_FAIL_CLOSED: bool = True
+
     @property
     def cors_origins(self) -> list[str]:
         if self.BACKEND_CORS_ORIGINS == "*":
             return ["*"]
         return [origin.strip() for origin in self.BACKEND_CORS_ORIGINS.split(",") if origin.strip()]
+
+    @property
+    def hsts_enabled(self) -> bool:
+        return self.ENVIRONMENT == "production" if self.HSTS_ENABLED is None else self.HSTS_ENABLED
 
 
 settings = Settings()

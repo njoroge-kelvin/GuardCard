@@ -13,6 +13,7 @@ dependencies = [
     "asyncpg",
     "bcrypt>=4.1",
     "passlib[bcrypt]",
+    "slowapi",
     "python-jose[cryptography]",
     "cryptography",
     "boto3",
@@ -25,6 +26,11 @@ test = [
     "pytest-asyncio",
     "httpx",
     "aiosqlite",
+    "moto[s3]",
+    "hypothesis",
+    "pytest-cov",
+    "ruff",
+    "mypy",
 ]
 
 [build-system]
@@ -40,10 +46,41 @@ asyncio_default_fixture_loop_scope = "session"
 asyncio_default_test_loop_scope = "session"
 testpaths = ["tests"]
 
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+extend-exclude = ["alembic/versions"]
 
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM", "RUF"]
+ignore = ["E501", "UP042", "B008", "SIM300"]
 
+[tool.ruff.lint.per-file-ignores]
+"tests/conftest.py" = ["E402"]  # env vars must be set before app import
+"app/db/base.py" = ["E402"]  # models import after Base is defined
 
+[tool.mypy]
+python_version = "3.12"
+plugins = ["pydantic.mypy"]
+warn_unused_ignores = true
+check_untyped_defs = true
 
+[[tool.mypy.overrides]]
+module = ["boto3.*", "botocore.*", "jose.*", "passlib.*", "slowapi.*", "limits.*"]
+ignore_missing_imports = true
 
+# Strictest settings where a typing mistake would be a security mistake.
+[[tool.mypy.overrides]]
+module = ["app.core.crypto", "app.services.tokenizer_engine"]
+disallow_untyped_defs = true
+disallow_any_generics = true
+warn_return_any = true
 
+[tool.coverage.run]
+source = ["app"]
+concurrency = ["greenlet", "thread"]
 
+[tool.coverage.report]
+fail_under = 90
+show_missing = true
+skip_covered = true

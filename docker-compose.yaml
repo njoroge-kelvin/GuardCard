@@ -3,15 +3,24 @@ services:
     build: .
     ports:
       - "8000:8000"
+    env_file:
+      - .env   # ENCRYPTION_KEYS, JWT_KEYS, ... (see .env.example)
     environment:
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@db:5432/${POSTGRES_DB:-app}
-      BACKEND_CORS_ORIGINS: "*"
+      BACKEND_CORS_ORIGINS: "http://localhost:3000"
+      EVIDENCE_LOCAL_DIR: /data/evidence
+      # Required: generate with `python -m app.cli generate-keys` and put them in .env
+      SECRET_KEY: ${SECRET_KEY:?run 'python -m app.cli generate-keys' and add the output to .env}
+      ENCRYPTION_KEYS: ${ENCRYPTION_KEYS:?missing ENCRYPTION_KEYS}
+      ENCRYPTION_ACTIVE_KEY_ID: ${ENCRYPTION_ACTIVE_KEY_ID:?missing ENCRYPTION_ACTIVE_KEY_ID}
+      FINGERPRINT_KEY: ${FINGERPRINT_KEY:?missing FINGERPRINT_KEY}
     depends_on:
       db:
         condition: service_healthy
     volumes:
       - .:/code
-    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+      - evidence_data:/data/evidence
+    command: sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload"
 
   db:
     image: postgres:16-alpine
@@ -31,3 +40,4 @@ services:
 
 volumes:
   postgres_data:
+  evidence_data:

@@ -19,6 +19,12 @@ RUN pip install --upgrade pip && pip install .
 # Now copy the rest of the source
 COPY . .
 
+# Run as an unprivileged user; /data/evidence is a volume mount point owned by that user.
+RUN useradd --system --uid 10001 --home-dir /code guardcard \
+    && mkdir -p /data/evidence \
+    && chown -R guardcard /data /code
+USER guardcard
+
 EXPOSE 8000
 
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["sh", "-c", "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000 --proxy-headers"]

@@ -60,6 +60,21 @@ def test_alg_none_and_unknown_kid_are_rejected():
     assert security.decode_token("garbage") is None
 
 
+def test_signing_key_rotation(monkeypatch):
+    old = security.create_access_token("u1", "admin")  # signed with k1
+    monkeypatch.setattr(settings, "JWT_ACTIVE_KEY_ID", "k2")
+    new = security.create_access_token("u1", "admin")
+    assert (
+        jwt.get_unverified_header(new)["kid"] == "k2"
+        and jwt.get_unverified_header(old)["kid"] == "k1"
+    )
+    assert security.decode_token(old) and security.decode_token(
+        new
+    )  # both verify while k1 is still listed
+    monkeypatch.setattr(settings, "JWT_KEYS", settings.JWT_KEYS.split(",")[1])  # k1 retired
+    assert security.decode_token(old) is None and security.decode_token(new)
+
+
 def test_jwt_key_config_validation():
     import pytest
 
